@@ -34,6 +34,7 @@ FLAVOURS = {"default": 0, "sdrplay": 1}
 AGC_LOW_DB, AGC_HIGH_DB = -18.0, -6.0
 AGC_START_GAIN = 60
 AGC_INTERVAL_S = 0.3
+AGC_SETTLE_S = 0.1  # samples of the old gain are still on their way
 
 _CALLBACK = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint32, ctypes.c_void_p)
 
@@ -173,14 +174,15 @@ class MiriSdrCaptureSource:
         self._block = np.empty(self._block_size, dtype=np.complex64)
         self._filled = 0
         self._dc: complex | None = None
-        self._peak = 0
+        self._peak = -1  # nothing measured yet
 
     def _on_samples(self, buffer, length, _context) -> None:
         """Called on the reader thread with interleaved 16-bit I and Q."""
         try:
             raw = np.ctypeslib.as_array(buffer, shape=(length,)).view(np.int16)
             self._last_samples_at = time.monotonic()
-            self._peak = max(self._peak, int(raw.max()), -int(raw.min()))
+            if time.monotonic() >= self._peak_from:
+                self._peak = max(self._peak, int(raw.max()), -int(raw.min()))
             iq = (raw.astype(np.float32) / 32768.0).view(np.complex64)
             while iq.size:
                 part = iq[: self._block_size - self._filled]
@@ -210,6 +212,7 @@ class MiriSdrCaptureSource:
     def _set_gain(self, gain: int) -> None:
         self._gain = gain
         self._call("set_tuner_gain", gain)
+        self._peak_from = time.monotonic() + AGC_SETTLE_S
 
     def _apply(self, config: RadioConfig, before: RadioConfig | None) -> None:
         """Send what changed since ``before`` (None: everything)."""
@@ -300,12 +303,12 @@ class MiriSdrCaptureSource:
                     if wanted.center_freq != config.center_freq:
                         self._ring.clear()  # samples of the old frequency
                     config = wanted
-                    self._peak = 0
+                    self._peak = -1
                     next_agc = now + AGC_INTERVAL_S
                 elif now >= next_agc:
                     next_agc = now + AGC_INTERVAL_S
-                    peak, self._peak = self._peak, 0
-                    if config.gain in ("auto", "-1"):
+                    peak, self._peak = self._peak, -1
+                    if peak >= 0 and config.gain in ("auto", "-1"):
                         gain = next_auto_gain(self._gain, 20 * np.log10(max(peak, 1) / 32768))
                         if gain != self._gain:
                             self._set_gain(gain)

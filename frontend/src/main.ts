@@ -29,6 +29,7 @@ import {
 interface ApiStatus {
   instance_id?: string;
   admin?: boolean;
+  can_move_band?: boolean;
   login_available?: boolean;
   source: string;
   running: boolean;
@@ -269,7 +270,7 @@ function settingsToRestore(status: ApiStatus): TuneChanges {
     demod_bw: bandwidthHz(),
     squelch: Number(ui.squelchSlider.value),
   };
-  if (status.admin || Math.abs(tunedFreq - center) <= 0.45 * rate) {
+  if (status.can_move_band || Math.abs(tunedFreq - center) <= 0.45 * rate) {
     listening.freq = Math.round(tunedFreq);
   }
   if (!status.admin) return listening;
@@ -549,12 +550,14 @@ const { gain } = status.config;
   ui.biasTeeCheck.checked = !!status.config.bias_tee;
   ui.directSamplingSelect.value = String(status.config.direct_sampling || 0);
   ui.wideFilterCheck.checked = !!status.config.wide_filter;
+  canMoveBand = !!status.can_move_band;
   showAdminState(!!status.admin, !!status.login_available);
 }
 
 // Shared receiver settings. The server enforces this; disabling them only shows
 // a listener what is out of reach.
 let isAdmin = false;
+let canMoveBand = false;
 function showAdminState(admin: boolean, loginAvailable: boolean): void {
   isAdmin = admin;
   const adminControls = [
@@ -1093,7 +1096,7 @@ window.addEventListener('pointermove', (event) => {
 
   // Dragging to the right shows lower frequencies, like pulling a map.
   const center = press.center - moved;
-  view.center = isAdmin
+  view.center = canMoveBand
     ? Math.min(FREQ_MAX_HZ, Math.max(FREQ_MIN_HZ, center))
     : clampToBand(center);
   // Inside the band the server follows during the drag, so data keeps coming.
@@ -1297,7 +1300,7 @@ ui.zoomStation.addEventListener('click', () => {
 });
 function turnPage(direction: number): void {
   const center = Math.min(FREQ_MAX_HZ, Math.max(FREQ_MIN_HZ, view.center + direction * 0.8 * view.rate));
-  view.center = isAdmin ? center : clampToBand(center);
+  view.center = canMoveBand ? center : clampToBand(center);
   commitView();
 }
 ui.pageDown.addEventListener('click', () => turnPage(-1));

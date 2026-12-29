@@ -187,6 +187,15 @@ impl From<String> for TuneError {
 }
 
 /// Analog filter width of the tuner in Hz.
+/// SDR_PUBLIC_TUNING: every listener may move the received band.
+pub fn public_tuning() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = env_string("SDR_PUBLIC_TUNING", "").to_lowercase();
+        matches!(value.as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
 pub fn tuner_bandwidth(sample_rate: u32, wide_filter: bool) -> u32 {
     if wide_filter {
         sample_rate
@@ -531,14 +540,15 @@ impl Shared {
         if let Some(freq) = req.freq {
             let offset = freq as f64 - cur.center_freq as f64;
             let edge = 0.45 * cur.sample_rate as f64;
-            if offset.abs() > edge && !admin {
+            let may_move = admin || public_tuning();
+            if offset.abs() > edge && !may_move {
                 return Err(TuneError::AdminOnly(
                     "That is outside the received band; only the admin can move it",
                 ));
             }
             // Alone, the admin also gets the band recentred for a station the
             // tuner filter weakens; it would throw other listeners off theirs.
-            let reach = if admin && alone && self.source_name() == "rtl-sdr" {
+            let reach = if may_move && alone && self.source_name() == "rtl-sdr" {
                 edge.min(tuner_bandwidth(cur.sample_rate, cur.wide_filter) as f64 / 2.0 - 100_000.0)
             } else {
                 edge

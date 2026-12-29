@@ -89,22 +89,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             **pipeline.status_for(cid),
             "admin": auth.is_admin(request),
+            "can_move_band": settings.public_tuning or auth.is_admin(request),
             "login_available": auth.login_available,
         }
 
-    def _new_center(freq: int, cid: str | None, admin: bool) -> int | None:
+    def _new_center(freq: int, cid: str | None, may_move: bool) -> int | None:
         """New hardware centre needed to receive ``freq``, None to stay.
 
-        Inside the captured band only the listening point moves. The admin,
-        while alone, also gets the band recentred for a station the tuner filter
+        Inside the captured band only the listening point moves. Who may
+        move the band, while alone, also gets the band recentred for a station the tuner filter
         weakens; with others connected that would throw them off their stations.
         """
         distance = abs(freq - pipeline.state.snapshot().center_freq)
         if distance > 0.45 * pipeline.state.snapshot().sample_rate:
-            if not admin:
+            if not may_move:
                 raise HTTPException(403, "That is outside the received band; only the admin can move it")
             return freq - pipeline.listen_offset(freq)
-        if admin and distance > pipeline.reach_hz() and not pipeline.others_connected(cid):
+        if may_move and distance > pipeline.reach_hz() and not pipeline.others_connected(cid):
             return freq - pipeline.listen_offset(freq)
         return None
 
@@ -112,7 +113,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hardware = {name: getattr(req, name) for name in HARDWARE_FIELDS}
         if not admin and any(value is not None for value in hardware.values()):
             raise HTTPException(403, "Only the admin can change the receiver settings")
-        center = None if req.freq is None else _new_center(req.freq, cid, admin)
+        center = None if req.freq is None else _new_center(
+            req.freq, cid, admin or settings.public_tuning
+        )
 
         if cid is None:
             # Old clients without an id share one listening state.
@@ -198,7 +201,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await ws.accept()
         cid = ws.query_params.get("cid")
         client_key = cid or uuid4().hex
-        admin = auth.is_admin(ws)
+        may_move = settings.public_tuning or auth.is_admin(ws)
         pipeline.register_client(client_key)
         if cid is not None:
             hub, queue = pipeline.subscribe_client_waterfall(cid)
@@ -216,10 +219,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         continue
                     view = {name: msg.get(name) for name in ("zoom", "pan", "pan_hz")}
                     if cid is not None:
-                        pipeline.set_client_view(cid, **view, may_retune=admin)
+                        pipeline.set_client_view(cid, **view, may_retune=may_move)
                         continue
                     before_center = pipeline.state.snapshot().center_freq
-                    pipeline.state.set_view(**view, may_retune=admin)
+                    pipeline.state.set_view(**view, may_retune=may_move)
                     if pipeline.state.snapshot().center_freq != before_center:
                         pipeline.reset_client_offsets(0)
                 except (KeyError, ValueError, TypeError, OverflowError, RecursionError):

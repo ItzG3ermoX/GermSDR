@@ -48,6 +48,9 @@ class Settings:
     # Tuner filter as wide as the captured band. Off: 1.5 MHz, which protects the
     # 8-bit ADC from strong stations but weakens the outer edges of the band.
     wide_filter: bool = False
+    # Let every listener move the received band. There is one receiver, so it
+    # moves for all of them. Gain, PPM, Bias-T etc. stay with the admin.
+    public_tuning: bool = False
     admin_password: str = field(default="", repr=False)
     host: str = "0.0.0.0"
     port: int = 8080
@@ -100,6 +103,7 @@ class Settings:
             audio_rate=_env_int("SDR_AUDIO_RATE", cls.audio_rate),
             source=(os.getenv("SDR_SOURCE") or cls.source).lower(),
             wide_filter=os.getenv("SDR_WIDE_FILTER", "").lower() in {"1", "true", "yes", "on"},
+            public_tuning=os.getenv("SDR_PUBLIC_TUNING", "").lower() in {"1", "true", "yes", "on"},
             admin_password=os.getenv("SDR_ADMIN_PASSWORD", ""),
             host=os.getenv("SDR_HOST", cls.host),
             port=_env_int("SDR_PORT", cls.port),

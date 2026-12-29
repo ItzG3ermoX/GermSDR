@@ -86,6 +86,7 @@ SDR_PPM=0
 SDR_FFT=32768
 SDR_BLOCK=65536
 SDR_WIDE_FILTER=0
+SDR_PUBLIC_TUNING=0
 SDR_ADMIN_PASSWORD=
 ```
 
@@ -99,6 +100,8 @@ Everyone can listen: tune inside the received band, choose mode, bandwidth and
 squelch, and zoom their own waterfall. Only the admin can move the band or change
 gain, PPM, FFT size, Bias-T and the other hardware options.
 
+- `SDR_PUBLIC_TUNING=1` lets every listener move the received band. There is one
+  receiver, so it moves for everybody. The hardware options stay with the admin.
 - Set `SDR_ADMIN_PASSWORD` (at least 8 characters) and use **Log in** in the page.
 - Without a password nobody can log in, and only a browser on the server itself
   (`http://localhost:8080`) has control.

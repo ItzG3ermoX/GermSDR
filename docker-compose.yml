@@ -20,5 +20,6 @@ services:
       # network: about 2.5 Mbit/s per listener for the waterfall.
       SDR_FFT: "${SDR_FFT:-8192}"
       SDR_RSP_FLAVOUR: "${SDR_RSP_FLAVOUR:-default}"
+      SDR_PUBLIC_TUNING: "${SDR_PUBLIC_TUNING:-0}"
       SDR_ADMIN_PASSWORD: "${SDR_ADMIN_PASSWORD:-}"
     restart: unless-stopped

@@ -186,7 +186,9 @@ async fn status(
 ) -> Json<Value> {
     let cid = params.get("cid").map(|c| c.as_str()).filter(|c| !c.is_empty());
     let mut status = s.shared.status_json(cid);
-    status["admin"] = s.auth.is_admin(peer, &headers).into();
+    let admin = s.auth.is_admin(peer, &headers);
+    status["admin"] = admin.into();
+    status["can_move_band"] = (admin || state::public_tuning()).into();
     status["login_available"] = s.auth.login_available().into();
     Json(status)
 }
@@ -305,7 +307,7 @@ fn handle_view_control(
         let half = 0.5 / v.zoom;
         let mut frac = 0.5 + (ph - cfg.center_freq as f64) / cfg.sample_rate as f64;
         let past_edge = (half - frac).max(frac - (1.0 - half)) > 1e-3 * half;
-        if past_edge && admin {
+        if past_edge && (admin || state::public_tuning()) {
             shared.scroll_band_to(ph, cfg.sample_rate as f64);
             let center = shared.config().center_freq as f64;
             frac = 0.5 + (ph - center) / cfg.sample_rate as f64;

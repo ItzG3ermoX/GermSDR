@@ -311,3 +311,22 @@ def test_drag_past_the_edge_moves_the_band_and_keeps_the_station():
     # The station left the band: it stops at the edge.
     pipeline.set_client_view("a", zoom=1.0, pan_hz=start + 2_400_000, may_retune=True)
     assert session.offset_hz == -0.45 * 2_400_000
+
+
+def test_public_tuning_lets_listeners_move_the_band_only():
+    app = _app(public_tuning=True)
+    with _client(app) as listener:
+        pipeline = app.state.pipeline
+        status = listener.get("/api/status?cid=a").json()
+        assert (status["admin"], status["can_move_band"]) == (False, True)
+        reply = listener.post("/api/tune?cid=a", json={"freq": 145_500_000, "mode": "nfm"})
+        assert reply.status_code == 200 and reply.json()["tuned_freq"] == 145_500_000
+        with listener.websocket_connect("/ws/waterfall?cid=a") as ws:
+            ws.send_text('{"pan_hz": 146000000}')
+            deadline = time.monotonic() + 5
+            while pipeline.state.snapshot().center_freq != 146_000_000:
+                assert time.monotonic() < deadline
+                ws.receive_bytes()
+        for change in ({"gain": 10}, {"bias_tee": True}, {"freq": 100_000_000, "ppm": 3}):
+            assert listener.post("/api/tune?cid=a", json=change).status_code == 403
+        assert pipeline.state.snapshot().center_freq == 146_000_000
