@@ -65,6 +65,28 @@ export interface UiElements {
   loginError: HTMLElement;
   loginCancel: HTMLButtonElement;
   loginSubmit: HTMLButtonElement;
+  labelStrip: HTMLElement;
+  bandSelect: HTMLSelectElement;
+  labelButton: HTMLButtonElement;
+  spectrumButton: HTMLButtonElement;
+  stepRow: HTMLElement;
+  pageDown: HTMLButtonElement;
+  pageUp: HTMLButtonElement;
+  zoomIn: HTMLButtonElement;
+  zoomOut: HTMLButtonElement;
+  zoomFull: HTMLButtonElement;
+  zoomStation: HTMLButtonElement;
+  paletteBar: HTMLElement;
+  clockUtc: HTMLElement;
+  clockLocal: HTMLElement;
+  helpButton: HTMLButtonElement;
+  helpPanel: HTMLElement;
+  helpClose: HTMLButtonElement;
+  labelDialog: HTMLDialogElement;
+  labelForm: HTMLFormElement;
+  labelInfo: HTMLElement;
+  labelName: HTMLInputElement;
+  labelCancel: HTMLButtonElement;
 }
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -139,6 +161,28 @@ export function getUi(): UiElements {
     loginError: byId<HTMLElement>('loginError'),
     loginCancel: byId<HTMLButtonElement>('loginCancel'),
     loginSubmit: byId<HTMLButtonElement>('loginSubmit'),
+    labelStrip: byId<HTMLElement>('labelStrip'),
+    bandSelect: byId<HTMLSelectElement>('bandSelect'),
+    labelButton: byId<HTMLButtonElement>('labelButton'),
+    spectrumButton: byId<HTMLButtonElement>('spectrumButton'),
+    stepRow: byId<HTMLElement>('stepRow'),
+    pageDown: byId<HTMLButtonElement>('pageDown'),
+    pageUp: byId<HTMLButtonElement>('pageUp'),
+    zoomIn: byId<HTMLButtonElement>('zoomIn'),
+    zoomOut: byId<HTMLButtonElement>('zoomOut'),
+    zoomFull: byId<HTMLButtonElement>('zoomFull'),
+    zoomStation: byId<HTMLButtonElement>('zoomStation'),
+    paletteBar: byId<HTMLElement>('paletteBar'),
+    clockUtc: byId<HTMLElement>('clockUtc'),
+    clockLocal: byId<HTMLElement>('clockLocal'),
+    helpButton: byId<HTMLButtonElement>('helpButton'),
+    helpPanel: byId<HTMLElement>('helpPanel'),
+    helpClose: byId<HTMLButtonElement>('helpClose'),
+    labelDialog: byId<HTMLDialogElement>('labelDialog'),
+    labelForm: byId<HTMLFormElement>('labelForm'),
+    labelInfo: byId<HTMLElement>('labelInfo'),
+    labelName: byId<HTMLInputElement>('labelName'),
+    labelCancel: byId<HTMLButtonElement>('labelCancel'),
   };
 }
 

@@ -1,6 +1,9 @@
 import './styles.css';
 import { WaterfallRenderer } from './waterfall';
 import { SpectrumView } from './spectrum';
+import { LabelStrip } from './labels';
+import { BAND_CHOICES, StationLabel, tuningSteps } from './stations';
+import { makeColorMap } from './colormap';
 import { bandsInRange, BAND_COLORS } from './bandplan';
 import { CLIENT_ID, connectAudio, connectWaterfall, AudioClient, WaterfallClient } from './ws-client';
 import {
@@ -64,6 +67,7 @@ function clientApi(path: string): string {
 
 const ui = getUi();
 const spectrum = new SpectrumView(ui.spectrum);
+const labels = new LabelStrip(ui.labelStrip);
 
 const DEFAULT_FREQ_HZ = 100_800_000; // until the first status reply
 const FREQ_MIN_HZ = 500_000;
@@ -424,10 +428,8 @@ function updateSignalMeter(signalDb: number, squelchOpen: boolean): void {
   // The server measures the channel only while somebody listens to it.
   const measured = signalDb > -159;
   const clamped = Math.max(-120, Math.min(-20, signalDb));
-  ui.sigBar.style.width = `${measured ? clamped + 120 : 0}%`;
+  ui.sigBar.style.clipPath = `inset(0 ${measured ? -20 - clamped : 100}% 0 0)`;
   ui.sigReadout.textContent = measured ? `${signalDb.toFixed(1)} dBFS` : '–';
-  const hue = signalDb > -40 ? 120 : signalDb > -70 ? 60 : 0;
-  ui.sigBar.style.background = `hsl(${hue}, 80%, 50%)`;
   if (Number(ui.squelchSlider.value) <= -150) {
     ui.squelchLed.textContent = '●';
     ui.squelchLed.style.color = '#5a7070';
@@ -484,7 +486,7 @@ async function refreshStatus(): Promise<void> {
   lastHardwareRate = status.config.sample_rate;
   const total = status.total_clients ?? status.waterfall_clients + status.audio_clients;
   const shared = (status.shared_tuner ?? true) && total > 1;
-  ui.clientReadout.textContent = `${total} client${total === 1 ? '' : 's'}${shared ? ' · shared tuner' : ''}`;
+  ui.clientReadout.textContent = `${total} online`;
   ui.clientReadout.title = shared
     ? 'Shared RF front-end (hardware centre/rate/gain); each browser has its own listening controls'
     : 'Single client';
@@ -625,7 +627,7 @@ waterfallClient = connectWaterfall(
   (frame) => {
     const { centerFreq, sampleRate } = frame;
     ensureRenderer(frame.fftSize).pushRow(frame.bins, centerFreq, sampleRate);
-    spectrum.push(frame.bins, centerFreq, sampleRate);
+    if (!ui.spectrum.hidden) spectrum.push(frame.bins, centerFreq, sampleRate);
     lastBinsCenter = centerFreq;
     lastBinsRate = sampleRate;
     const arrived = Math.abs(centerFreq - view.center) < 0.002 * view.rate
@@ -777,6 +779,19 @@ function drawFreqStrip(): void {
   }
 
   drawPassband(ctx, width, height, 8 * ratio);
+  // The marker that can be dragged: the passband as a tab hanging on the ruler.
+  const band = modeBand(selectedMode(ui.modeSegments));
+  const middle = freqToCanvasX(tunedFreq) * width;
+  const lo = Math.min(middle - 5 * ratio, freqToCanvasX(tunedFreq + band.lo) * width);
+  const hi = Math.max(middle + 5 * ratio, freqToCanvasX(tunedFreq + band.hi) * width);
+  ctx.strokeStyle = '#ffd65a';
+  ctx.lineWidth = 2 * ratio;
+  ctx.beginPath();
+  ctx.moveTo(lo - 4 * ratio, 10 * ratio);
+  ctx.lineTo(lo, ratio);
+  ctx.lineTo(hi, ratio);
+  ctx.lineTo(hi + 4 * ratio, 10 * ratio);
+  ctx.stroke();
 }
 
 // Shade what we are listening to and mark its frequency. It may sit anywhere in
@@ -801,10 +816,12 @@ function draw(): void {
   r.draw(floor, ceiling, view.center, view.rate);
 
   drawBandPlan();
-  spectrum.draw(floor, ceiling, view.center, view.rate);
-  const spectrumCtx = ui.spectrum.getContext('2d');
+  if (!ui.spectrum.hidden) spectrum.draw(floor, ceiling, view.center, view.rate);
+  const spectrumCtx = ui.spectrum.hidden ? null : ui.spectrum.getContext('2d');
   if (spectrumCtx) drawPassband(spectrumCtx, ui.spectrum.width, ui.spectrum.height);
   drawFreqStrip();
+  labels.update(canvasXToFreq(0), canvasXToFreq(1));
+  showTuningControls();
 
   // Update zoom readout
   if (r.zoom > 1) {
@@ -816,6 +833,7 @@ function draw(): void {
 
   const now = performance.now();
   if (now - lastFpsAt >= 1000) {
+    showPaletteBar();
     ui.frameReadout.textContent = `${frameCount} fps`;
     frameCount = 0;
     lastFpsAt = now;
@@ -979,9 +997,9 @@ ui.freqReadout.addEventListener('click', () => {
 //  - drag the yellow marker on the ruler: tune.
 // Two fingers pinch (WaterfallRenderer).
 const FREQ_STEP_WHILE_DRAGGING_MS = 120;
-const scopes = [ui.canvas, ui.spectrum, ui.freqStrip];
+const scopes = [ui.canvas, ui.spectrum, ui.bandPlan, ui.labelStrip, ui.freqStrip];
 const activePointers = new Set<number>();
-let press: { id: number; x: number; y: number; center: number; marker: number | null } | undefined;
+let press: { id: number; x: number; y: number; center: number; marker: number | null; label?: StationLabel } | undefined;
 let dragging = false;
 let dragSendTimer: number | undefined;
 
@@ -1007,6 +1025,18 @@ function endPress(): void {
   setScopeCursor('');
 }
 
+// Tell the server where the view was moved to.
+function commitView(): void {
+  holdView(2000);
+  waterfallClient?.panToHz(view.center);
+  if (Math.abs(clampToBand(view.center) - view.center) > 1e-3 * view.rate) {
+    // The receiver moves too, and with it perhaps the station.
+    tuneCount += 1;
+    lastHardwareCenter = view.center;
+    window.setTimeout(() => void refreshStatus(), 250);
+  }
+}
+
 function onScopePress(event: PointerEvent): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return;
   activePointers.add(event.pointerId);
@@ -1022,6 +1052,7 @@ function onScopePress(event: PointerEvent): void {
     y: event.clientY,
     center: view.center,
     marker: onMarker(event) ? tunedFreq : null,
+    label: labels.labelOf(event.target),
   };
 }
 for (const scope of scopes) scope.addEventListener('pointerdown', onScopePress);
@@ -1066,9 +1097,13 @@ window.addEventListener('pointermove', (event) => {
 window.addEventListener('pointerup', (event) => {
   activePointers.delete(event.pointerId);
   if (!press || event.pointerId !== press.id) return;
-  const { marker } = press;
+  const { marker, label } = press;
   const wasDrag = dragging;
   endPress();
+  if (!wasDrag && label) {
+    tuneToStation(label);
+    return;
+  }
   if (!wasDrag) {
     const rect = ui.canvas.getBoundingClientRect();
     const x01 = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
@@ -1079,14 +1114,7 @@ window.addEventListener('pointerup', (event) => {
     void tuneQuickly();
     return;
   }
-  holdView(2000);
-  waterfallClient?.panToHz(view.center);
-  if (Math.abs(clampToBand(view.center) - view.center) > 1e-3 * view.rate) {
-    // The receiver moves too, and with it perhaps the station.
-    tuneCount += 1;
-    lastHardwareCenter = view.center;
-    window.setTimeout(() => void refreshStatus(), 250);
-  }
+  commitView();
 });
 
 window.addEventListener('pointercancel', (event) => {
@@ -1175,22 +1203,169 @@ ui.modeSegments.addEventListener('click', (event) => {
   });
 });
 
-// Quick band buttons (OpenWebRX-style): set frequency + mode/bandwidth default.
-document.querySelectorAll<HTMLButtonElement>('[data-tune-freq]').forEach((button) => {
-  button.addEventListener('click', () => {
-    const freq = Number(button.dataset.tuneFreq);
-    if (!Number.isFinite(freq) || freq <= 0) return;
-    const mode = button.dataset.tuneMode;
-    if (mode) {
-      setMode(ui.modeSegments, mode);
-      updateBwSliderPresets(mode);
-      const preset = BW_PRESETS[mode] ?? BW_PRESETS.am;
-      ui.bwSlider.value = String(preset.default);
-      updateBwReadout();
-    }
-    safeTune(mode ? { freq: snapFreq(freq), mode, demod_bw: bandwidthHz() } : { freq: snapFreq(freq) });
-  });
+function tuneTo(freq: number, mode: string): void {
+  setMode(ui.modeSegments, mode);
+  updateBwSliderPresets(mode);
+  ui.bwSlider.value = String((BW_PRESETS[mode] ?? BW_PRESETS.am).default);
+  updateBwReadout();
+  safeTune({ freq, mode, demod_bw: bandwidthHz() });
+}
+function tuneToStation(label: StationLabel): void {
+  tuneTo(label.tune ?? label.freq, label.mode);
+}
+// Mouse and touch are handled with the drag; this is Enter or Space.
+ui.labelStrip.addEventListener('click', (event) => {
+  const label = event.detail === 0 ? labels.labelOf(event.target) : undefined;
+  if (label) tuneToStation(label);
 });
+
+for (const [group, choices] of Object.entries(BAND_CHOICES)) {
+  const element = document.createElement('optgroup');
+  element.label = group;
+  for (const { name, freq, mode } of choices) element.append(new Option(name, `${freq}|${mode}`));
+  ui.bandSelect.append(element);
+}
+ui.bandSelect.addEventListener('change', () => {
+  const [freq, mode] = ui.bandSelect.value.split('|');
+  ui.bandSelect.value = '';
+  ui.bandSelect.blur();
+  if (mode) tuneTo(Math.round(Number(freq)), mode);
+});
+
+// Step buttons: -large -medium -small +small +medium +large, to suit the mode.
+const stepButtons = [...ui.stepRow.querySelectorAll('button')];
+function showTuningControls(): void {
+  const [small, medium, large] = tuningSteps(selectedMode(ui.modeSegments), tunedFreq);
+  [-large, -medium, -small, small, medium, large].forEach((hz, i) => {
+    const button = stepButtons[i];
+    if (button.dataset.hz === String(hz)) return;
+    const size = Math.abs(hz);
+    const text = size >= 1e6 ? `${size / 1e6}M` : size >= 1e3 ? `${size / 1e3}k` : String(size);
+    button.dataset.hz = String(hz);
+    button.textContent = (hz < 0 ? '−' : '+') + text;
+    button.title = `${hz < 0 ? 'Down' : 'Up'} ${size >= 1e3 ? `${size / 1e3} kHz` : `${size} Hz`}`;
+  });
+  const own = labels.ownAt(tunedFreq);
+  ui.labelButton.classList.toggle('on', Boolean(own));
+  ui.labelButton.title = own ? `Remove the label "${own.name}"` : 'Add a label for this frequency';
+}
+ui.stepRow.addEventListener('click', (event) => {
+  const hz = Number((event.target as HTMLElement).dataset.hz);
+  const next = tunedFreq + hz;
+  if (!hz || next < FREQ_MIN_HZ || next > FREQ_MAX_HZ) return;
+  tuneCount += 1; // a status reply already on its way shows the old frequency
+  tunedFreq = next;
+  showFrequency();
+  void tuneQuickly();
+});
+
+ui.labelButton.addEventListener('click', () => {
+  const own = labels.ownAt(tunedFreq);
+  if (own) {
+    labels.remove(own);
+    return;
+  }
+  ui.labelInfo.textContent = `${ui.freqReadout.textContent} · ${selectedMode(ui.modeSegments).toUpperCase()}`;
+  ui.labelName.value = '';
+  ui.labelDialog.showModal();
+});
+ui.labelCancel.addEventListener('click', () => ui.labelDialog.close());
+ui.labelForm.addEventListener('submit', () => {
+  const name = ui.labelName.value.trim();
+  if (name && !labels.add(Math.round(tunedFreq), name, selectedMode(ui.modeSegments))) {
+    showNotice('This browser does not allow saving; the label lasts until you close the page.');
+  }
+});
+
+ui.zoomIn.addEventListener('click', () => ensureRenderer(currentFft).setZoom((renderer?.zoom ?? 1) * 2));
+ui.zoomOut.addEventListener('click', () => ensureRenderer(currentFft).setZoom((renderer?.zoom ?? 1) / 2));
+ui.zoomFull.addEventListener('click', () => ensureRenderer(currentFft).setZoom(1));
+ui.zoomStation.addEventListener('click', () => {
+  const band = modeBand(selectedMode(ui.modeSegments));
+  view.center = tunedFreq; // the zoom keeps the station where it is: the middle
+  ensureRenderer(currentFft).setZoom(lastHardwareRate / (6 * (band.hi - band.lo)));
+  zoomView(renderer!.zoom); // also when the zoom was already right
+});
+function turnPage(direction: number): void {
+  const center = Math.min(FREQ_MAX_HZ, Math.max(FREQ_MIN_HZ, view.center + direction * 0.8 * view.rate));
+  view.center = isAdmin ? center : clampToBand(center);
+  commitView();
+}
+ui.pageDown.addEventListener('click', () => turnPage(-1));
+ui.pageUp.addEventListener('click', () => turnPage(1));
+
+// Small choices that only concern this browser.
+function remember(key: string, value: string): void {
+  try {
+    localStorage.setItem(`germsdr.${key}`, value);
+  } catch {
+    // Not remembered, nothing else to do.
+  }
+}
+function remembered(key: string): string | null {
+  try {
+    return localStorage.getItem(`germsdr.${key}`);
+  } catch {
+    return null;
+  }
+}
+
+function showSpectrum(on: boolean): void {
+  ui.spectrum.hidden = !on;
+  ui.spectrumButton.setAttribute('aria-pressed', String(on));
+}
+showSpectrum(remembered('spectrum') !== '0');
+ui.spectrumButton.addEventListener('click', () => {
+  showSpectrum(Boolean(ui.spectrum.hidden));
+  remember('spectrum', ui.spectrum.hidden ? '0' : '1');
+});
+
+const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+function showTab(id: string): void {
+  for (const tab of tabs) {
+    const selected = tab.id === id;
+    tab.setAttribute('aria-selected', String(selected));
+    document.getElementById(tab.getAttribute('aria-controls')!)!.hidden = !selected;
+  }
+}
+const lastTab = remembered('tab');
+if (tabs.some((tab) => tab.id === lastTab)) showTab(lastTab!);
+for (const tab of tabs) {
+  tab.addEventListener('click', () => {
+    showTab(tab.id);
+    remember('tab', tab.id);
+  });
+}
+
+function showHelp(open: boolean): void {
+  ui.helpPanel.hidden = !open;
+  if (!open) remember('helpSeen', '1');
+}
+// Greets a newcomer on a big screen; on a phone it would cover the picture.
+if (!remembered('helpSeen') && window.matchMedia('(min-width: 1000px)').matches) showHelp(true);
+ui.helpButton.addEventListener('click', () => showHelp(Boolean(ui.helpPanel.hidden)));
+ui.helpClose.addEventListener('click', () => showHelp(false));
+
+function showClock(): void {
+  const now = new Date();
+  ui.clockUtc.textContent = now.toISOString().slice(11, 16);
+  ui.clockLocal.textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+showClock();
+window.setInterval(showClock, 1000);
+
+// The palette as a bar over the whole dB range of the two sliders.
+function showPaletteBar(): void {
+  const lut = makeColorMap(selectedPalette(ui.paletteSelect));
+  const at = (db: number): number => ((db + 140) / 140) * 100;
+  const floor = at(Number(ui.floorSlider.value));
+  const ceiling = at(Number(ui.ceilingSlider.value));
+  const stops = Array.from({ length: 11 }, (_, i) => {
+    const c = Math.round(i * 25.5) * 4;
+    return `rgb(${lut[c]} ${lut[c + 1]} ${lut[c + 2]}) ${(floor + ((ceiling - floor) * i) / 10).toFixed(1)}%`;
+  });
+  ui.paletteBar.style.background = `linear-gradient(90deg, ${stops.join(', ')})`;
+}
 
 ui.gainSlider.addEventListener('input', updateRangeOutputs);
 ui.gainSlider.addEventListener('change', () => safeTune({ gain: gainValue(ui.gainSlider) }));
@@ -1310,7 +1485,7 @@ ui.audioButton.addEventListener('click', async () => {
 window.addEventListener('keydown', (event) => {
   // Leave browser shortcuts (Ctrl +) and focused controls alone: arrows belong
   // to a focused slider or list, Space to a focused checkbox or button.
-  if (event.ctrlKey || event.metaKey || event.altKey || ui.loginDialog.open) return;
+  if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
   const focused = document.activeElement;
   if (focused instanceof HTMLInputElement || focused instanceof HTMLSelectElement) return;
   if (event.key === ' ' && focused?.matches('button, summary')) return;
@@ -1358,5 +1533,12 @@ window.addEventListener('keydown', (event) => {
 updateRangeOutputs();
 updateVolumeOutput();
 void refreshStatus();
-window.setInterval(() => void refreshStatus(), 1500);
+let sinceStatus = 0;
+window.setInterval(() => {
+  // Three times as often while listening, for a lively signal meter.
+  sinceStatus += 1;
+  if (!audio && sinceStatus < 3) return;
+  sinceStatus = 0;
+  void refreshStatus();
+}, 500);
 requestAnimationFrame(draw);

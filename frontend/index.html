@@ -11,21 +11,21 @@
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
         <strong class="brand-name">GermSDR</strong>
         <span class="brand-sub"><span class="led"></span><span id="sourceLabel">starting</span></span>
-        <div class="readouts">
-          <span id="srReadout" class="wide-only">2.4 MHz</span>
-          <span id="fftReadout" class="wide-only">32768 FFT</span>
-          <span id="frameReadout" class="wide-only">0 fps</span>
-          <span id="dropReadout" class="wide-only">0 drops</span>
-          <span id="clientReadout">0 clients</span>
+        <div class="clock" title="Universal time and your local time">
+          <span><b id="clockUtc">--:--</b> UTC</span>
+          <span class="wide-only"><b id="clockLocal">--:--</b> local</span>
         </div>
+        <span id="clientReadout" class="clients">0 clients</span>
+        <button id="helpButton" class="icon-btn" type="button" title="Help" aria-label="Help"><i data-lucide="circle-question-mark"></i></button>
         <button id="adminButton" class="admin-btn" type="button">Log in</button>
       </header>
 
       <main class="workspace">
         <section class="viewport">
           <div class="scope-top">
-            <canvas id="bandPlan" class="band-plan" aria-label="Band plan"></canvas>
             <canvas id="spectrum" class="spectrum" aria-label="Live spectrum"></canvas>
+            <canvas id="bandPlan" class="band-plan" aria-label="Band plan"></canvas>
+            <div id="labelStrip" class="label-strip" role="group" aria-label="Known stations"></div>
             <canvas id="freqStrip" class="freq-strip" aria-label="Frequency ruler"></canvas>
           </div>
           <div class="waterfall-wrap">
@@ -48,10 +48,6 @@
               Listen
             </button>
             <button id="panelToggle" class="panel-toggle" type="button" aria-controls="rxBody" aria-expanded="true" aria-label="Show or hide the controls"></button>
-            <div class="signal-row" title="Signal strength at the tuned channel, measured while listening">
-              <span id="sigMeter" class="sig-meter"><span class="sig-bar" id="sigBar"></span></span>
-              <span id="sigReadout">–</span>
-            </div>
           </div>
 
           <div id="rxBody" class="rx-body">
@@ -64,6 +60,17 @@
                 <button id="tuneButton" class="tune-btn" type="button">Tune</button>
               </div>
 
+            <div class="tool-row">
+              <select id="bandSelect" aria-label="Go to a band"><option value="">Band…</option></select>
+              <button id="labelButton" type="button" title="Add a label for this frequency"><i data-lucide="star"></i><span>Label</span></button>
+              <button id="spectrumButton" type="button" aria-pressed="true" title="Show or hide the spectrum"><i data-lucide="activity"></i><span>Spectrum</span></button>
+            </div>
+
+            <div id="stepRow" class="step-row" role="group" aria-label="Tuning steps">
+              <button type="button"></button><button type="button"></button><button type="button"></button>
+              <button type="button"></button><button type="button"></button><button type="button"></button>
+            </div>
+
             <div class="segments" id="modeSegments">
                 <button type="button" data-mode="wbfm" class="active">WBFM</button>
                 <button type="button" data-mode="nfm" title="Narrow FM: PMR, CB, 2 m, 70 cm">NFM</button>
@@ -73,57 +80,86 @@
                 <button type="button" data-mode="cw">CW</button>
               </div>
 
-            <div class="band-chips" aria-label="Quick bands">
-              <button type="button" data-tune-freq="7100000" data-tune-mode="lsb" title="40m amateur band (7.100 MHz LSB)">40m</button>
-              <button type="button" data-tune-freq="7300000" data-tune-mode="am" title="41m shortwave broadcast (7.300 MHz AM)">41m</button>
-              <button type="button" data-tune-freq="9500000" data-tune-mode="am" title="31m shortwave broadcast (9.500 MHz AM)">31m</button>
-              <button type="button" data-tune-freq="14200000" data-tune-mode="usb" title="20m amateur band (14.200 MHz USB)">20m</button>
-              <button type="button" data-tune-freq="21200000" data-tune-mode="usb" title="15m amateur band (21.200 MHz USB)">15m</button>
-              <button type="button" data-tune-freq="27185000" data-tune-mode="nfm" title="CB channel 19 (27.185 MHz FM)">CB</button>
-              <button type="button" data-tune-freq="99700000" data-tune-mode="wbfm" title="FM broadcast (99.700 MHz)">FM</button>
-              <button type="button" data-tune-freq="124000000" data-tune-mode="am" title="Airband (124.000 MHz AM)">Air</button>
-              <button type="button" data-tune-freq="145500000" data-tune-mode="nfm" title="2m amateur calling channel (145.500 MHz FM)">2m</button>
-              <button type="button" data-tune-freq="446006250" data-tune-mode="nfm" title="PMR446 channel 1 (446.00625 MHz FM)">PMR</button>
+            <div class="icon-row" role="group" aria-label="View">
+              <button id="pageDown" type="button" title="Lower frequencies" aria-label="Lower frequencies"><i data-lucide="chevron-left"></i></button>
+              <button id="zoomOut" type="button" title="Zoom out" aria-label="Zoom out"><i data-lucide="zoom-out"></i></button>
+              <button id="zoomFull" type="button" title="Show the whole band" aria-label="Show the whole band"><i data-lucide="maximize-2"></i></button>
+              <button id="zoomStation" type="button" title="Zoom to the tuned station" aria-label="Zoom to the tuned station"><i data-lucide="crosshair"></i></button>
+              <button id="zoomIn" type="button" title="Zoom in" aria-label="Zoom in"><i data-lucide="zoom-in"></i></button>
+              <button id="pageUp" type="button" title="Higher frequencies" aria-label="Higher frequencies"><i data-lucide="chevron-right"></i></button>
             </div>
 
-            <div class="field">
+            <div class="tabs" role="tablist" aria-label="Settings">
+              <button type="button" role="tab" id="tab-audio" aria-controls="page-audio" aria-selected="true">Audio</button>
+              <button type="button" role="tab" id="tab-wf" aria-controls="page-wf" aria-selected="false">Waterfall</button>
+              <button type="button" role="tab" id="tab-rf" aria-controls="page-rf" aria-selected="false">Receiver</button>
+              <button type="button" role="tab" id="tab-stat" aria-controls="page-stat" aria-selected="false">Status</button>
+            </div>
+
+            <div class="tab-page" role="tabpanel" id="page-audio" aria-labelledby="tab-audio">
+              <div class="field">
               <div class="field-head">
                 <span class="field-label">Volume</span>
                 <output id="volumeOutput">100%</output>
               </div>
               <input id="volumeSlider" type="range" min="0" max="2" step="0.05" value="1" />
             </div>
-
-            <div class="field">
+              <div class="field">
               <div class="field-head">
                 <span class="field-label">Squelch <span class="squelch-led" id="squelchLed" title="Squelch open/closed">●</span></span>
                 <output id="squelchOutput">off</output>
               </div>
               <input id="squelchSlider" type="range" min="-160" max="-20" step="1" value="-160" title="Squelch threshold in dBFS. -160 = off." />
             </div>
-
-            <div class="field">
+              <div class="field">
               <div class="field-head">
                 <span id="bwLabel" class="field-label">Bandwidth</span>
                 <output id="bwOutput">15 kHz</output>
               </div>
               <input id="bwSlider" type="range" min="5" max="15" step="1" value="15" aria-labelledby="bwLabel" />
             </div>
+            </div>
 
-            <details class="sdr-details">
-              <summary class="field-summary">Waterfall and spectrum</summary>
-              <div class="sdr-controls-body">
-
-            <div class="field">
+            <div class="tab-page" role="tabpanel" id="page-wf" aria-labelledby="tab-wf" hidden>
+              <div id="paletteBar" class="palette-bar" aria-hidden="true"></div>
+              <div class="field-grid">
+                <label class="field compact">
+                <div class="field-head">
+                  <span class="field-label">Floor</span>
+                  <output id="floorOutput">-110</output>
+                </div>
+                <input id="floorSlider" type="range" min="-140" max="-20" value="-110" />
+              </label>
+                <label class="field compact">
+                <div class="field-head">
+                  <span class="field-label">Ceiling</span>
+                  <output id="ceilingOutput">-25</output>
+                </div>
+                <input id="ceilingSlider" type="range" min="-120" max="0" value="-25" />
+              </label>
+              </div>
+              <label class="check-row">
+              <input id="autoContrast" type="checkbox" checked />
+              <span>Auto contrast</span>
+            </label>
+              <div class="field">
               <div class="field-head">
                 <span class="field-label">Zoom</span>
                 <output id="zoomOutput">1.0x</output>
               </div>
               <input id="zoomSlider" type="range" min="0" max="600" step="1" value="0" title="Zoom into the waterfall (wheel zooms at cursor; pinch on touch)" />
             </div>
-
-            <div class="field-grid">
-              <label class="field compact">
+              <div class="field-grid">
+                <label class="field compact">
+                <span class="field-label">Palette</span>
+                <select id="paletteSelect">
+                  <option value="spectrum">Spectrum</option>
+                  <option value="inferno">Inferno</option>
+                  <option value="viridis">Viridis</option>
+                  <option value="mono">Mono</option>
+                </select>
+              </label>
+                <label class="field compact">
                 <span class="field-label">FFT size</span>
                 <select id="fftSelect">
                   <option value="2048">2048</option>
@@ -133,88 +169,48 @@
                   <option value="32768" selected>32768</option>
                 </select>
               </label>
-              <label class="field compact">
-                <span class="field-label">Palette</span>
-                <select id="paletteSelect">
-                  <option value="spectrum">Spectrum</option>
-                  <option value="inferno">Inferno</option>
-                  <option value="viridis">Viridis</option>
-                  <option value="mono">Mono</option>
-                </select>
-              </label>
-            </div>
-
-            <label class="check-row">
-              <input id="autoContrast" type="checkbox" checked />
-              <span>Auto contrast</span>
-            </label>
-
-            <div class="field-grid">
-              <label class="field compact">
-                <div class="field-head">
-                  <span class="field-label">Floor</span>
-                  <output id="floorOutput">-110</output>
-                </div>
-                <input id="floorSlider" type="range" min="-140" max="-20" value="-110" />
-              </label>
-              <label class="field compact">
-                <div class="field-head">
-                  <span class="field-label">Ceiling</span>
-                  <output id="ceilingOutput">-25</output>
-                </div>
-                <input id="ceilingSlider" type="range" min="-120" max="0" value="-25" />
-              </label>
-            </div>
-
-            <div class="field-grid">
-              <label class="field compact">
+              </div>
+              <div class="field-grid">
+                <label class="field compact">
                 <span class="field-label">Snap step <span class="unit">MHz</span></span>
                 <input id="snapStep" type="number" min="0" step="0.01" value="0.1" title="Snap click/tune to nearest multiple (MHz). 0 = off." />
               </label>
-              <label class="check-row inline">
+                <label class="check-row inline">
                 <input id="snapEnabled" type="checkbox" />
                 <span>Snap grid</span>
               </label>
+              </div>
             </div>
 
-            <p class="hint">Click or tap to tune · drag to move the band · drag the yellow marker to tune · wheel or pinch to zoom · wheel over a digit of the frequency to change it</p>
-              </div>
-            </details>
-
-            <details class="sdr-details">
-              <summary class="field-summary">Receiver hardware</summary>
-              <div class="sdr-controls-body">
-                <p id="adminHint" class="hint" hidden></p>
-                <div class="field">
+            <div class="tab-page" role="tabpanel" id="page-rf" aria-labelledby="tab-rf" hidden>
+              <p id="adminHint" class="hint" hidden></p>
+              <div class="field">
               <div class="field-head">
                 <span class="field-label">Gain <span class="unit">dB</span></span>
                 <output id="gainOutput">30</output>
               </div>
               <input id="gainSlider" type="range" min="-1" max="49" step="1" value="30" />
             </div>
-
-            
-
-            <div class="field">
+              <div class="field">
               <div class="field-head">
                 <span class="field-label">PPM correction</span>
                 <output id="ppmOutput">0</output>
               </div>
               <input id="ppmSlider" type="range" min="-150" max="150" step="1" value="0" title="Frequency correction in parts per million" />
             </div>
-                <label class="check-row">
+              <label class="check-row">
                   <input id="rtlAgcCheck" type="checkbox" />
                   <span>RTL AGC (digital)</span>
                 </label>
-                <label class="check-row" title="Pass the whole captured band at full strength. Off: 1.5 MHz filter, better next to strong stations.">
+              <label class="check-row" title="Pass the whole captured band at full strength. Off: 1.5 MHz filter, better next to strong stations.">
                   <input id="wideFilterCheck" type="checkbox" />
                   <span>Full-band tuner filter</span>
                 </label>
-                <label class="check-row">
+              <label class="check-row">
                   <input id="biasTeeCheck" type="checkbox" />
                   <span>Bias-T power</span>
                 </label>
-                <label class="field compact">
+              <label class="field compact">
                   <span class="field-label">Direct sampling</span>
                   <select id="directSamplingSelect">
                     <option value="0">Off</option>
@@ -222,10 +218,35 @@
                     <option value="2">Q-channel</option>
                   </select>
                 </label>
-              </div>
-            </details>
+            </div>
+
+            <dl class="tab-page stats" role="tabpanel" id="page-stat" aria-labelledby="tab-stat" hidden>
+              <dt>Received band</dt><dd id="srReadout">2.4 MHz</dd>
+              <dt>Resolution</dt><dd id="fftReadout">32768 FFT</dd>
+              <dt>Picture</dt><dd id="frameReadout">0 fps</dd>
+              <dt>Lost data</dt><dd id="dropReadout">0 drops</dd>
+            </dl>
+          </div>
+
+          <div class="signal-row" title="Signal strength of the tuned station, relative to full scale. Measured while listening.">
+            <span id="sigMeter" class="sig-meter"><span class="sig-bar" id="sigBar"></span></span>
+            <span id="sigReadout">–</span>
+            <span class="sig-scale" aria-hidden="true"><i>−120</i><i>−100</i><i>−80</i><i>−60</i><i>−40</i><i>−20</i></span>
           </div>
         </aside>
+
+        <section id="helpPanel" class="help-panel" aria-label="Help" hidden>
+          <button id="helpClose" class="icon-btn" type="button" aria-label="Close help"><i data-lucide="x"></i></button>
+          <h2>How it works</h2>
+          <ul>
+            <li><b>Tune:</b> click the waterfall, the spectrum or a station label.</li>
+            <li><b>Move:</b> drag the waterfall or the ruler.</li>
+            <li><b>Fine-tune:</b> drag the yellow marker, or turn the wheel over a digit.</li>
+            <li><b>Zoom:</b> wheel or two fingers.</li>
+            <li><b>Own labels:</b> tune to a station and press Label. They stay in this browser.</li>
+            <li><b>Keys:</b> arrows tune, + and − zoom, Space starts or stops the sound.</li>
+          </ul>
+        </section>
       </main>
     </div>
     <dialog id="loginDialog" class="login-dialog" aria-labelledby="loginTitle">
@@ -240,8 +261,20 @@
         <input id="loginPassword" type="password" autocomplete="current-password" maxlength="1000" required />
         <p id="loginError" class="login-warning" role="alert" hidden></p>
         <div class="login-actions">
-          <button id="loginCancel" type="button">Cancel</button>
+          <button id="loginCancel" class="secondary" type="button">Cancel</button>
           <button id="loginSubmit" class="primary" type="submit">Log in</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="labelDialog" class="login-dialog" aria-labelledby="labelTitle">
+      <form id="labelForm" method="dialog">
+        <h2 id="labelTitle">Add a label</h2>
+        <p id="labelInfo"></p>
+        <label class="field-label" for="labelName">Name</label>
+        <input id="labelName" type="text" maxlength="24" autocomplete="off" required />
+        <div class="login-actions">
+          <button id="labelCancel" class="secondary" type="button">Cancel</button>
+          <button class="primary" type="submit">Add</button>
         </div>
       </form>
     </dialog>
