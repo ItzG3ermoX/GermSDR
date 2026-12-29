@@ -348,3 +348,46 @@ def test_am_low_notes_are_clean(monkeypatch, native):
     k = int(round(60 * pcm.size / 48_000))
     tone = power[k - 6 : k + 7].sum()
     assert np.sqrt((power.sum() - tone) / tone) < 0.04
+
+
+@pytest.mark.parametrize("rate", [1_024_000, 2_000_000, 2_048_000, 2_400_000, 2_560_000, 3_200_000])
+@pytest.mark.parametrize("target", [300_000, 48_000])
+def test_resampler_stays_small_and_accurate(rate, target):
+    if_rate, _stages = dsp._channelizer_spec(rate, target)
+    up, down = dsp._resample_factors(if_rate, 48_000)
+    assert max(up, down) <= 1024
+    true_if = rate / (rate // target)
+    assert abs(true_if * up / down / 48_000 - 1) < 50e-6
+
+
+def test_block_size_is_rounded_to_usb_packets(monkeypatch):
+    monkeypatch.setenv("SDR_BLOCK", "50000")
+    with pytest.warns(UserWarning, match="SDR_BLOCK"):
+        assert Settings.from_env().block_size == 50_176
+    with pytest.raises(ValueError):
+        Settings(source="sim", block_size=50_000)
+
+
+def test_malformed_view_messages_do_not_drop_or_leak_the_client():
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from backend.server import create_app
+
+    app = create_app(Settings(source="sim"))
+    with TestClient(app) as client:
+        pipeline = app.state.pipeline
+        with client.websocket_connect("/ws/waterfall?cid=a") as ws:
+            for text in ('{"zoom":1' + "0" * 400 + "}", '{"zoom":[1]}', '{"pan":"x"}', "[1]", "nonsense"):
+                ws.send_text(text)
+            ws.send_text('{"zoom":4}')
+            deadline = time.monotonic() + 5
+            while pipeline.state.view[0] != 4 and time.monotonic() < deadline:
+                ws.receive_bytes()
+            assert pipeline.state.view[0] == 4
+        deadline = time.monotonic() + 5
+        while pipeline.waterfall.client_count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pipeline.waterfall.client_count == 0
+        assert pipeline.unique_client_count == 0

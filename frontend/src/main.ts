@@ -215,6 +215,32 @@ interface TuneResponse {
 let tuneCount = 0;
 let tunesInFlight = 0;
 
+// Errors get their own box: the source label is rewritten by every status poll.
+let noticeTimer: number | undefined;
+function showNotice(message: string): void {
+  ui.notice.textContent = message;
+  ui.notice.hidden = false;
+  window.clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => {
+    ui.notice.hidden = true;
+  }, 8000);
+}
+
+// FastAPI sends {"detail": "text"} or {"detail": [{"loc": [...], "msg": "text"}]}.
+function serverErrorText(body: string, status: number): string {
+  try {
+    const { detail } = JSON.parse(body) as { detail?: unknown };
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail) && detail.length > 0) {
+      const { loc, msg } = detail[0] as { loc?: unknown[]; msg?: string };
+      if (msg) return `${loc?.at(-1) ?? 'request'}: ${msg}`;
+    }
+  } catch {
+    // Not JSON (e.g. a proxy error page).
+  }
+  return `Server error ${status}`;
+}
+
 interface TuneChanges {
   freq?: number;
   mode?: string;
@@ -292,8 +318,7 @@ async function sendTune(changes: TuneChanges): Promise<void> {
     // Go back so the UI never shows a value the server rejected.
     tunedFreq = oldTunedFreq;
     showFrequency();
-    const message = await response.text();
-    throw new Error(message);
+    throw new Error(serverErrorText(await response.text(), response.status));
   }
 
   // The backend decides whether this was an in-band retune (just move the
@@ -342,7 +367,7 @@ async function sendTune(changes: TuneChanges): Promise<void> {
 // status label instead of leaving an unhandled promise rejection.
 function safeTune(changes: TuneChanges): void {
   void tune(changes).catch((error: unknown) => {
-    ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
+    showNotice(error instanceof Error ? error.message : 'tune failed');
   });
 }
 
@@ -1112,7 +1137,7 @@ ui.modeSegments.addEventListener('click', (event) => {
     updateBwSliderPresets(oldMode);
     ui.bwSlider.value = String(oldBw);
     updateBwReadout();
-    ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
+    showNotice(error instanceof Error ? error.message : 'tune failed');
   });
 });
 
@@ -1171,10 +1196,10 @@ ui.zoomSlider.addEventListener('input', () => {
 
 ui.volumeSlider.addEventListener('input', updateVolumeOutput);
 
-function detectDevice(): void {
-  if (/Mobi|Android/i.test(navigator.userAgent)) ui.fftSelect.value = '8192';
-}
-detectDevice();
+// A slider moved with the mouse or a finger gives the keyboard back to tuning.
+document.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach((slider) => {
+  slider.addEventListener('pointerup', () => window.setTimeout(() => slider.blur()));
+});
 ui.fftSelect.addEventListener('change', () => safeTune({ fft_size: Number(ui.fftSelect.value) }));
 ui.paletteSelect.addEventListener('change', () => renderer?.setColorMap(selectedPalette(ui.paletteSelect)));
 ui.floorSlider.addEventListener('input', updateRangeOutputs);
@@ -1234,7 +1259,7 @@ ui.audioButton.addEventListener('click', async () => {
     ui.audioButton.innerHTML = '<span data-lucide="volume-x"></span>Stop Audio';
     refreshIcons();
   } catch (error) {
-    ui.sourceLabel.textContent = error instanceof Error ? error.message : 'audio failed';
+    showNotice(error instanceof Error ? error.message : 'audio failed');
   } finally {
     audioStarting = false;
     ui.audioButton.disabled = false;
@@ -1245,9 +1270,12 @@ ui.audioButton.addEventListener('click', async () => {
 // Keyboard shortcuts
 // --------------------------------------------------------------------------
 window.addEventListener('keydown', (event) => {
-  // Don't intercept when the user is typing in the frequency input
+  // Leave browser shortcuts (Ctrl +) and focused controls alone: arrows belong
+  // to a focused slider or list, Space to a focused checkbox or button.
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
   const focused = document.activeElement;
-  if (focused === ui.frequencyInput || focused === ui.frequencyUnit || focused === ui.snapStep) return;
+  if (focused instanceof HTMLInputElement || focused instanceof HTMLSelectElement) return;
+  if (event.key === ' ' && focused?.matches('button, summary')) return;
 
   switch (event.key) {
     case ' ':

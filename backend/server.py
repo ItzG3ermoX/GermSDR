@@ -215,11 +215,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Client sends {"zoom": float, "pan": float, "pan_hz": float} as JSON
             # text to drive server-side zoom/pan. pan_hz (absolute view-centre
             # frequency) comes from drag-to-pan. Last-writer-wins; no ack needed.
-            try:
-                while True:
+            while True:
+                try:
                     msg = await ws.receive_json()
-                    # Ignore malformed/non-object messages (JSON arrays,
-                    # strings, etc.) instead of crashing the listener task.
                     if not isinstance(msg, dict):
                         continue
                     before_center = pipeline.state.snapshot().center_freq
@@ -230,8 +228,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                     if pipeline.state.snapshot().center_freq != before_center:
                         pipeline.reset_client_offsets()
-            except (WebSocketDisconnect, RuntimeError, KeyError, ValueError, TypeError, AttributeError):
-                pass
+                except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                    continue  # malformed message: ignore it, keep the client
+                except (WebSocketDisconnect, RuntimeError):
+                    return
 
         receiver = asyncio.create_task(receive_view())
         try:
@@ -261,11 +261,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Catch any late RuntimeError from the send path (ASGI send after close).
             pass
         finally:
-            receiver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await receiver
+            # Unsubscribe first, so nothing below can leave a ghost client.
             pipeline.waterfall.unsubscribe(queue)
             pipeline.unregister_client(client_key)
+            receiver.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await receiver
 
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket) -> None:

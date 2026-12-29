@@ -49,6 +49,7 @@
             <canvas id="waterfall" aria-label="Live SDR waterfall"></canvas>
             <div id="wfCrosshair" class="wf-crosshair" hidden></div>
             <div id="wfCursorFreq" class="wf-cursor-freq" hidden></div>
+            <div id="notice" class="notice" role="alert" hidden></div>
             <div class="hud">
               <span id="zoomReadout" class="hud-zoom" style="display:none">1.0x zoom</span>
               <span class="hud-spacer"></span>
@@ -76,12 +77,12 @@
             </div>
 
             <div class="band-chips" aria-label="Quick bands">
-              <button type="button" data-tune-freq="7100000" data-tune-mode="am" title="40m amateur band (7.100 MHz AM)">40m</button>
+              <button type="button" data-tune-freq="7100000" data-tune-mode="lsb" title="40m amateur band (7.100 MHz LSB)">40m</button>
               <button type="button" data-tune-freq="7300000" data-tune-mode="am" title="41m shortwave broadcast (7.300 MHz AM)">41m</button>
               <button type="button" data-tune-freq="9500000" data-tune-mode="am" title="31m shortwave broadcast (9.500 MHz AM)">31m</button>
-              <button type="button" data-tune-freq="14200000" data-tune-mode="am" title="20m amateur band (14.200 MHz)">20m</button>
-              <button type="button" data-tune-freq="21100000" data-tune-mode="am" title="15m amateur band (21.100 MHz)">15m</button>
-              <button type="button" data-tune-freq="27555000" data-tune-mode="am" title="CB channel 19 (27.555 MHz)">CB</button>
+              <button type="button" data-tune-freq="14200000" data-tune-mode="usb" title="20m amateur band (14.200 MHz USB)">20m</button>
+              <button type="button" data-tune-freq="21200000" data-tune-mode="usb" title="15m amateur band (21.200 MHz USB)">15m</button>
+              <button type="button" data-tune-freq="27185000" data-tune-mode="am" title="CB channel 19 (27.185 MHz AM)">CB</button>
               <button type="button" data-tune-freq="99700000" data-tune-mode="wbfm" title="FM broadcast (99.700 MHz)">FM</button>
               <button type="button" data-tune-freq="124000000" data-tune-mode="am" title="Airband (124.000 MHz AM)">Air</button>
               <button type="button" data-tune-freq="145500000" data-tune-mode="wbfm" title="2m amateur band (145.500 MHz)">2m</button>

@@ -54,7 +54,8 @@ fn main() {
         eprintln!("[config] invalid SDR_FFT={fft_size}, using 32768");
         fft_size = 32_768;
     }
-    let block_size = state::env_int("SDR_BLOCK", 65_536).max(256) as usize;
+    // librtlsdr only accepts whole 512-byte USB packets (256 IQ samples).
+    let block_size = (state::env_int("SDR_BLOCK", 65_536).clamp(256, 1 << 22) as usize).div_ceil(256) * 256;
     let fps = state::env_float("SDR_WATERFALL_FPS", 25.0).max(1.0);
 
     let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

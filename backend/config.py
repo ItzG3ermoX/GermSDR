@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,8 +15,7 @@ def _env_int(name: str, default: int) -> int:
     try:
         return int(value.replace("_", ""))
     except (ValueError, TypeError):
-        import warnings as _w
-        _w.warn(f"Invalid SDR_{name}={value!r}, falling back to default {default}")
+        warnings.warn(f"Invalid {name}={value!r}, falling back to default {default}")
         return default
 
 
@@ -26,8 +26,7 @@ def _env_float(name: str, default: float) -> float:
     try:
         return float(value)
     except (ValueError, TypeError):
-        import warnings as _w
-        _w.warn(f"Invalid SDR_{name}={value!r}, falling back to default {default}")
+        warnings.warn(f"Invalid {name}={value!r}, falling back to default {default}")
         return default
 
 
@@ -64,6 +63,8 @@ class Settings:
             raise ValueError(
                 "fft_size must be one of: 2048, 4096, 8192, 16384, 32768"
             )
+        if self.block_size % 256:
+            raise ValueError("block_size must be a multiple of 256")
         validate_ppm(self.ppm)
         if self.audio_rate != 48_000:
             raise ValueError("audio_rate must be 48000 Hz")
@@ -72,13 +73,19 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        # librtlsdr only accepts whole 512-byte USB packets (256 IQ samples);
+        # with any other size it silently delivers different blocks.
+        requested = _env_int("SDR_BLOCK", cls.block_size)
+        block_size = -(-requested // 256) * 256
+        if block_size != requested:
+            warnings.warn(f"SDR_BLOCK={requested} rounded up to {block_size}")
         return cls(
             sample_rate=_env_int("SDR_RATE", cls.sample_rate),
             center_freq=_env_int("SDR_FREQ", cls.center_freq),
             gain=os.getenv("SDR_GAIN", cls.gain),
             ppm=_env_float("SDR_PPM", cls.ppm),
             fft_size=_env_int("SDR_FFT", cls.fft_size),
-            block_size=_env_int("SDR_BLOCK", cls.block_size),
+            block_size=block_size,
             ring_slots=_env_int("SDR_RING_SLOTS", cls.ring_slots),
             waterfall_fps=_env_float("SDR_WATERFALL_FPS", cls.waterfall_fps),
             audio_rate=_env_int("SDR_AUDIO_RATE", cls.audio_rate),

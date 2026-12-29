@@ -279,10 +279,22 @@ fn channelize(chain: &mut DemodChain, sample_rate: u32, target_if: u32) -> u32 {
     sample_rate / decim
 }
 
-fn configure_resampler(chain: &mut DemodChain, if_rate: u32, audio_rate: u32) {
+/// Smallest (up, down) within 25 ppm; mirrors `_resample_factors` in
+/// backend/dsp.py, which explains why the exact ratio is not used.
+fn resample_ratio(if_rate: u32, audio_rate: u32) -> (u32, u32) {
+    let exact = audio_rate as f64 / if_rate.max(1) as f64;
+    for limit in [64u64, 128, 256, 512, 1024, 2048, 4096] {
+        let (up, down) = limit_denominator(exact, limit);
+        if (up as f64 / down as f64 / exact - 1.0).abs() <= 25e-6 {
+            return (up, down);
+        }
+    }
     let g = gcd(if_rate, audio_rate);
-    let up = audio_rate / g;
-    let down = if_rate / g;
+    (audio_rate / g, if_rate / g)
+}
+
+fn configure_resampler(chain: &mut DemodChain, if_rate: u32, audio_rate: u32) {
+    let (up, down) = resample_ratio(if_rate, audio_rate);
     if up == down || up == 0 || down == 0 {
         chain.configure_resampler(1, 1, None);
     } else {
@@ -395,6 +407,14 @@ mod tests {
                 (0..bins.len()).filter(|&i| bins[i] as i32 > max as i32 - 50).collect();
             assert!(strong[strong.len() - 1] - strong[0] <= 6, "zoom {zoom}: smeared");
         }
+    }
+
+    #[test]
+    fn odd_rates_use_a_short_resampler() {
+        assert_eq!(resample_ratio(300_000, 48_000), (4, 25));
+        assert_eq!(resample_ratio(48_000, 48_000), (1, 1));
+        assert_eq!(resample_ratio(341_333, 48_000), (9, 64));
+        assert_eq!(resample_ratio(48_761, 48_000), (63, 64));
     }
 
     #[test]

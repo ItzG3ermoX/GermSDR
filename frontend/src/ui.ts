@@ -36,6 +36,7 @@ export interface UiElements {
   snapEnabled: HTMLInputElement;
   audioButton: HTMLButtonElement;
   sourceLabel: HTMLElement;
+  notice: HTMLElement;
   freqReadout: HTMLElement;
   modeReadout: HTMLElement;
   bwReadout: HTMLElement;
@@ -96,6 +97,7 @@ export function getUi(): UiElements {
     snapEnabled: byId<HTMLInputElement>('snapEnabled'),
     audioButton: byId<HTMLButtonElement>('audioButton'),
     sourceLabel: byId<HTMLElement>('sourceLabel'),
+    notice: byId<HTMLElement>('notice'),
     freqReadout: byId<HTMLElement>('freqReadout'),
     modeReadout: byId<HTMLElement>('modeReadout'),
     bwReadout: byId<HTMLElement>('bwReadout'),

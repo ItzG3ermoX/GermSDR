@@ -5,7 +5,6 @@ from functools import lru_cache
 
 import numpy as np
 from scipy.signal import firwin, lfilter, lfilter_zi, resample_poly, upfirdn
-from math import gcd
 
 from . import native as _native
 
@@ -675,9 +674,18 @@ def _lowpass(sample_rate: int, cutoff_hz: float, taps: int = 127) -> np.ndarray:
 
 @lru_cache(maxsize=8)
 def _resample_factors(sample_rate: int, audio_rate: int):
-    """Return (up, down) coprime factors for resample_poly."""
-    g = gcd(audio_rate, sample_rate)
-    return audio_rate // g, sample_rate // g
+    """Smallest (up, down) within 25 ppm of audio_rate/sample_rate.
+
+    Exact for the usual rates. Odd capture rates give IF rates such as
+    341333 Hz, whose exact ratio 48000/341333 needs a filter with millions of
+    taps; 9/64 is the same thing to far better than any receiver's crystal.
+    """
+    exact = Fraction(audio_rate, sample_rate)
+    for limit in (64, 128, 256, 512, 1024, 2048, 4096):
+        ratio = exact.limit_denominator(limit)
+        if abs(ratio / exact - 1) <= Fraction(25, 1_000_000):
+            return ratio.numerator, ratio.denominator
+    return exact.numerator, exact.denominator
 
 
 @lru_cache(maxsize=16)

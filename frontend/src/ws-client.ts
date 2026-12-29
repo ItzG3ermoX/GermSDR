@@ -97,6 +97,10 @@ export interface AudioClient {
 }
 
 export async function connectAudio(): Promise<AudioClient> {
+  // Browsers offer AudioWorklet only on https:// pages and on localhost.
+  if (!window.isSecureContext) {
+    throw new Error('Audio needs HTTPS. Open this page over https:// (or on localhost).');
+  }
   const ctx = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
 
   // Warn if the browser created a different rate than asked — the backend
@@ -106,7 +110,12 @@ export async function connectAudio(): Promise<AudioClient> {
     throw new Error(`Audio output requires 48000 Hz; browser selected ${ctx.sampleRate} Hz.`);
   }
 
-  await ctx.audioWorklet.addModule('/audio-processor.js');
+  try {
+    await ctx.audioWorklet.addModule('/audio-processor.js');
+  } catch (error) {
+    await ctx.close();
+    throw error;
+  }
   const node = new AudioWorkletNode(ctx, 'sdr-audio', {
     numberOfOutputs: 1,
     outputChannelCount: [2],
