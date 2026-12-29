@@ -1,7 +1,10 @@
 # Settings go into a file named .env next to this one; see .env.example.
 services:
   websdr:
-    build: .
+    build:
+      context: .
+      args:
+        DIGITAL_VOICE: "${GERMSDR_DIGITAL_VOICE:-0}"
     ports:
       - "${GERMSDR_PORT:-8073}:8080"
     # The whole USB tree, so a receiver that is unplugged and plugged in again

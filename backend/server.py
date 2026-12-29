@@ -332,6 +332,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {
                 "key": spec.key, "label": spec.label, "group": spec.group, "help": spec.help,
                 "view": spec.view, "available": spec.available,
+                "install": "" if spec.available else spec.install,
                 "allowed": admin or not spec.admin_only,
                 "presets": [dataclasses.asdict(preset) for preset in spec.presets],
             }

@@ -141,7 +141,7 @@ class SdrPipeline:
         self._waterfall_task: asyncio.Task[None] | None = None
         self.demod_state = DemodState()
         self.source: CaptureSource = build_capture_source(self.ring, self.state, settings)
-        self.decoders = DecoderManager(settings.max_decoders)
+        self.decoders = DecoderManager(settings.max_decoders, self._play_decoded)
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._seq = 0
@@ -238,6 +238,11 @@ class SdrPipeline:
         for session in self.sessions.values():
             session.offset_hz = max(-edge, min(edge, session.offset_hz - moved))
             session.view.set_pan(session.view.pan - moved / config.sample_rate)
+
+    def _play_decoded(self, cid: str, pcm: bytes) -> None:
+        hub = self.client_audio_hubs.get(cid)
+        if hub is not None:
+            hub.publish(pcm)
 
     def tuning_of(self, cid: str) -> tuple[float, str]:
         session = self.get_session(cid)
@@ -562,7 +567,9 @@ class SdrPipeline:
             self._log_dsp_error("Demodulation for one listener")
             session.demod_state = DemodState()
             return
-        hub.publish(np.asarray(pcm, dtype="<f4").tobytes(order="C"))
+        # The sound of a digital voice decoder takes the place of its buzzing.
+        if not self.decoders.speaks_to(cid):
+            hub.publish(np.asarray(pcm, dtype="<f4").tobytes(order="C"))
         session.signal_strength_db = session.demod_state.last_signal_power_db
         session.squelch_open = session.demod_state.squelch_open
 

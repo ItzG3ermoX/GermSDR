@@ -6,7 +6,8 @@ import { CLIENT_ID } from './ws-client';
 interface Preset { label: string; hz: number; mode: string }
 interface DecoderInfo {
   key: string; label: string; group: string; help: string; available: boolean; allowed: boolean;
-  view: 'text' | 'log' | 'rds' | 'table' | 'image';
+  install?: string;
+  view: 'voice' | 'text' | 'log' | 'rds' | 'table' | 'image';
   presets: Preset[];
 }
 type Row = Record<string, string | number>;
@@ -75,7 +76,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     presets.replaceChildren();
     if (!info) return;
     const usable = info.available && info.allowed;
-    help.textContent = !info.available ? 'Not installed on this server.'
+    help.textContent = !info.available ? info.install || 'Not installed on this server.'
       : !info.allowed ? 'Pager messages are private. Log in as admin to read them.' : info.help;
     for (const preset of usable ? info.presets : []) {
       const button = element('button', '', preset.label) as HTMLButtonElement;

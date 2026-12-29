@@ -44,6 +44,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY tools/build-decoders.sh /tmp/
 RUN sh /tmp/build-decoders.sh /opt/decoders
+# Digital voice is off unless asked for: see "Digital voice" in the README.
+ARG DIGITAL_VOICE=0
+RUN if [ "$DIGITAL_VOICE" = 1 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends libpulse-dev \
+        && DECODERS="mbelib dsd" sh /tmp/build-decoders.sh /opt/decoders; \
+    fi
 
 FROM python:3.11-slim-bookworm AS backend
 RUN apt-get update && apt-get install -y --no-install-recommends libusb-1.0-0 \

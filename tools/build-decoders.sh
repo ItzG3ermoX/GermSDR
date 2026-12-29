@@ -62,6 +62,18 @@ hfdl() {
         && cmake_build dumphfdl -DSOAPYSDR=OFF && keep build/src/dumphfdl dumphfdl
 }
 
+# Digital voice, only on request (DECODERS="mbelib dsd"). mbelib's authors warn
+# that programs made from it may be covered by patents. Check the rules where
+# you live. Also needs libpulse-dev.
+mbelib() {
+    fetch mbelib lwvmobile/mbelib 34adf9f054bc5650ace162a4917dcbc2cfa6102e && cmake_build install
+}
+dsd() {
+    fetch dsd lwvmobile/dsd-fme 7dd2a43b4c4c426f6d01c16bf6d08e3716ac20b6 \
+        && cmake_build dsd-fme -DCMAKE_DISABLE_FIND_PACKAGE_RTLSDR=ON -DCMAKE_DISABLE_FIND_PACKAGE_CODEC2=ON \
+        && keep build/dsd-fme dsd-fme
+}
+
 for name in ${DECODERS:-multimon ft8 rtl433 adsb ais libacars acars vdl2 hfdl}; do
     if (set -e; "$name") > "$WORK/$name.log" 2>&1; then
         echo "decoder $name: built"

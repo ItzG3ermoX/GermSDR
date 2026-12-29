@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import IO, Callable
 
 import numpy as np
 
@@ -62,12 +64,13 @@ class Spec:
     group: str
     help: str
     create: Callable[..., Decoder]  # (emit, mode)
-    view: str  # how the page shows it: text, rds, table, image
+    view: str  # how the page shows it: text, log, rds, table, image, voice
     presets: tuple[Preset, ...] = ()
     # Decoders of a whole service listen here, whatever the listener is tuned to.
     fixed_hz: int | None = None
     span_hz: int = 0  # how much around it is needed
     program: str | None = None
+    install: str = ""  # shown when the program is missing
     # Messages meant for one person: pagers. Not for a public page.
     admin_only: bool = False
 
@@ -101,6 +104,7 @@ class ProgramDecoder(Decoder):
 
     program = ""
     arguments: tuple[str, ...] = ()
+    speaks = False  # sound on the standard output, text on the error output
 
     def __init__(self, emit: Emit):
         super().__init__(emit)
@@ -128,6 +132,7 @@ class ProgramDecoder(Decoder):
         assert self._process is not None and self._process.stdin is not None
         try:
             self._process.stdin.write(data)
+            self._process.stdin.flush()
         except (OSError, ValueError):
             pass  # it ended: started again above
 
@@ -138,15 +143,30 @@ class ProgramDecoder(Decoder):
             raise FileNotFoundError(self.program)
         self._process = subprocess.Popen(
             [path, *self.arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, env=program_environment(), bufsize=0,
+            stderr=subprocess.PIPE if self.speaks else subprocess.DEVNULL,
+            env=program_environment(), cwd=tempfile.gettempdir(),
         )
-        threading.Thread(
-            target=self._read, args=(self._process,), name=f"{self.program}-output", daemon=True
-        ).start()
+        lines = self._process.stderr if self.speaks else self._process.stdout
+        readers = [(self._read, lines)]
+        if self.speaks:
+            readers.append((self._read_sound, self._process.stdout))
+        for reader, pipe in readers:
+            threading.Thread(target=reader, args=(pipe,), name=f"{self.program}-output", daemon=True).start()
 
-    def _read(self, process: subprocess.Popen[bytes]) -> None:
-        assert process.stdout is not None
-        for raw in iter(lambda: process.stdout.readline(65_536), b""):
+    def sound(self, data: bytes) -> None:
+        """Some sound. Called on a reader thread."""
+
+    def _read_sound(self, pipe: IO[bytes]) -> None:
+        with contextlib.suppress(ValueError):  # closed meanwhile
+            while (data := pipe.read1(65_536)) and not self._closed:
+                self.sound(data)
+
+    def _read(self, pipe: IO[bytes]) -> None:
+        with contextlib.suppress(ValueError):
+            self._read_lines(pipe)
+
+    def _read_lines(self, pipe: IO[bytes]) -> None:
+        for raw in iter(lambda: pipe.readline(65_536), b""):
             if self._closed:
                 break
             text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -171,7 +191,7 @@ class ProgramDecoder(Decoder):
         self.abort()
         if self._process is not None:
             self._process.wait()
-            for pipe in (self._process.stdin, self._process.stdout):
+            for pipe in (self._process.stdin, self._process.stdout, self._process.stderr):
                 if pipe is not None:
                     try:
                         pipe.close()

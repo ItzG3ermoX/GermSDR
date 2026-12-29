@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import time
 
 import numpy as np
@@ -14,6 +15,7 @@ from backend.decoders import SPECS, adsb, rds
 from backend.decoders.channel import Channelizer
 from backend.decoders.pictures import SSTV_MODES
 from backend.decoders.programs import AircraftData, Ft8
+from backend.decoders.voice import Dmr, SlotChooser
 from backend.server import create_app
 
 
@@ -219,6 +221,45 @@ def test_ft8_waits_for_the_time_slot(tmp_path):
     assert [(e["text"], e["audio_hz"], e["slot"]) for e in events] == [("CQ OK1ABC JO70", 1_200, 0)]
 
 
+def dmr_call(seconds, rate=48_000):
+    frames = [signals.speech(30 + i // 9 % 30, 18, i) for i in range(int(seconds * 50))]
+    return signals.dmr(frames, 9_112, 2_300_123, rate)
+
+
+@needs("dmr")
+@pytest.mark.parametrize("noise", [0.1, 0.5])
+def test_dmr_voice(noise):
+    events = []
+    decoder = SPECS["dmr"].create(events.append, "")
+    channel = Channelizer(240_000, 30_000, decoder.rate, decoder.width)
+    signal = signals.on_air(padded(dmr_call(3.6, 240_000), 240_000), 240_000, 30_000, noise)
+    try:
+        for i in range(0, signal.size - 16_383, 16_384):
+            decoder.process(channel.process(signal[i : i + 16_384]))
+        decoder.finish()
+    finally:
+        decoder.close()
+    assert texts(e for e in events if e["type"] == "message") == ["Slot 1: 2300123 to group 9112"]
+    sound = np.concatenate([np.frombuffer(e["pcm"], "<f4") for e in events if e["type"] == "sound"])
+    assert 3.3 < sound.size / 48_000 < 4.0
+    assert 0.02 < np.sqrt(np.mean(sound**2)) < 0.5 and np.abs(sound).max() <= 1.1
+
+
+def test_dmr_log_and_slots():
+    lines = []
+    reader = Dmr(lines.append)
+    for _ in range(3):
+        reader.line("\x1b[32m SLOT 2 TGT=9 SRC=2300001 Private Call \x1b[0m")
+    reader.line("\x1b[31m SLOT 1 TGT=5 SRC=6 Group Encrypted Call")
+    reader.line("00:50:18 Sync: +DMR  [slot1]  slot2  | Color Code=01 | IDLE")
+    assert texts(lines) == ["Slot 2: 2300001 privately to 9", "Slot 1: 6 to group 5 (encrypted, no sound)"]
+
+    chooser = SlotChooser()
+    one, two, quiet = (np.tile(np.array(pair, dtype=np.int16), (4_000, 1)) for pair in ((5, 0), (7, 9), (0, 9)))
+    heard = [int(chooser.choose(part)[0]) for part in (one, two, quiet, quiet, quiet, two)]
+    assert heard == [5, 7, 0, 0, 9, 9]
+
+
 # --- the server -------------------------------------------------------------
 
 
@@ -268,6 +309,26 @@ def test_pagers_are_for_the_admin(app):
             assert "private" in ws.receive_json()["text"]
         client.post("/api/login", json={"password": "long-password"})
         assert {d["key"]: d for d in client.get("/api/decoders").json()}["pocsag"]["allowed"]
+
+
+def test_voice_decoder_replaces_the_raw_sound(app, monkeypatch):
+    class Speaker(decoders.Decoder):
+        def process(self, iq):
+            self.emit({"type": "sound", "pcm": np.full(10, 0.25, "<f4").tobytes()})
+
+    spec = dataclasses.replace(SPECS["dmr"], create=lambda emit, mode: Speaker(emit), program=None)
+    monkeypatch.setitem(SPECS, "dmr", spec)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/audio?cid=a") as sound, client.websocket_connect("/ws/audio?cid=b") as other:
+            assert len(sound.receive_bytes()) > 40
+            with client.websocket_connect("/ws/decoder?cid=a&kind=dmr") as ws:
+                assert status(ws)["state"] == "running"
+                while len(sound.receive_bytes()) != 40:  # what was already on its way
+                    pass
+                assert [len(sound.receive_bytes()) for _ in range(5)] == [40] * 5
+                assert len(other.receive_bytes()) > 40
+            while len(sound.receive_bytes()) == 40:
+                pass
 
 
 def test_unknown_decoder_and_switched_off():

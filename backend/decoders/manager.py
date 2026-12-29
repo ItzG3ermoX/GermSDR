@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 
@@ -23,6 +24,9 @@ SETTLE_SECONDS = 0.8  # tuning must rest this long before a decoder follows it
 QUEUE_BLOCKS = 40
 
 
+Play = Callable[[str, bytes], None]  # (listener, 48 kHz float samples)
+
+
 class TooManyDecoders(RuntimeError):
     pass
 
@@ -35,10 +39,11 @@ class Key:
 
 
 class Runner:
-    def __init__(self, spec: Spec, key: Key):
+    def __init__(self, spec: Spec, key: Key, play: Play):
         self.spec = spec
         self.key = key
         self.listeners: set[Subscription] = set()
+        self._play = play
         self._blocks: queue.Queue[tuple[np.ndarray, int, int] | None] = queue.Queue(QUEUE_BLOCKS)
         self._loop = asyncio.get_running_loop()
         self._stopped = False
@@ -55,7 +60,10 @@ class Runner:
 
     def _publish(self, event: dict[str, object]) -> None:
         for listener in tuple(self.listeners):
-            listener.put(event)
+            if event["type"] == "sound":
+                self._play(listener.cid, event["pcm"])
+            else:
+                listener.put(event)
 
     def _set_status(self, state: str, text: str) -> None:
         status = {"type": "status", "state": state, "text": text, "hz": self.key.hz}
@@ -137,8 +145,9 @@ class Subscription:
 
 
 class DecoderManager:
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, play: Play = lambda cid, pcm: None):
         self._limit = limit
+        self._play = play
         self._runners: dict[Key, Runner] = {}
         self._subscriptions: set[Subscription] = set()
 
@@ -149,6 +158,10 @@ class DecoderManager:
     @property
     def wanted(self) -> bool:
         return bool(self._subscriptions)
+
+    def speaks_to(self, cid: str) -> bool:
+        """This listener hears a decoder instead of the raw signal."""
+        return any(s.cid == cid and s.spec.view == "voice" for s in self._subscriptions)
 
     def key_for(self, spec: Spec, tuned_hz: float, mode: str) -> Key:
         if spec.fixed_hz is not None:
@@ -172,7 +185,7 @@ class DecoderManager:
     def _attach(self, subscription: Subscription, key: Key) -> None:
         runner = self._runners.get(key)
         if runner is None:
-            runner = self._runners[key] = Runner(subscription.spec, key)
+            runner = self._runners[key] = Runner(subscription.spec, key, self._play)
         subscription.runner = runner
         runner.add(subscription)
 

@@ -167,7 +167,19 @@ decoder, press one of its usual frequencies or tune yourself, and press
 - ADS-B, ACARS, VDL2 and AIS need their own band. While you look at 1090 MHz, the
   receiver cannot also receive FM.
 - The Rust server has no decoders yet.
-- Digital voice (DMR, D-STAR, TETRA) is not included.
+
+### Digital voice
+
+DMR voice is optional and off. It needs `mbelib`, whose authors warn that programs
+made from it may be covered by patents. Check whether you may use it, and what you
+may listen to, where you live. To switch it on, put `GERMSDR_DIGITAL_VOICE=1` in
+`.env` and run `docker compose up -d --build`. Without Docker, install
+`libpulse-dev` and run `sudo DECODERS="mbelib dsd" tools/build-decoders.sh /opt/decoders`.
+
+Tune to the channel, start **DMR voice** and press **Listen**. While it runs you
+hear only decoded speech. If both time slots talk, you hear the one that began
+first. Encrypted calls stay silent. D-STAR, YSF, NXDN, P25 and TETRA are not
+included.
 
 ## RSP1 and MSi.SDR clones
 

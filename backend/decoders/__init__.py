@@ -7,6 +7,7 @@ from .manager import DecoderManager, Subscription, TooManyDecoders
 from .pictures import Fax, Sstv
 from .programs import Acars, Adsb, Ais, Ft8, Hfdl, Ism, Multimon, Packet, Vdl2
 from .rds import Rds
+from .voice import Dmr
 
 ACARS_CENTER = 131_650_000
 ACARS_CHANNELS = (131.450, 131.475, 131.525, 131.550, 131.725, 131.825, 131.850)
@@ -84,6 +85,9 @@ SPECS: dict[str, Spec] = {
              _multimon("DTMF"), "log", program="multimon-ng"),
         *(Spec(name.lower(), f"{name} call tones", "Home and signals", "Five-tone selective calls on an FM channel.",
                _multimon(name), "log", program="multimon-ng") for name in ("ZVEI1", "ZVEI2", "EEA", "CCIR")),
+        Spec("dmr", "DMR voice", "Digital voice", "Tune to a DMR channel and press Listen. Encrypted calls stay silent.",
+             lambda emit, mode: Dmr(emit), "voice", program="dsd-fme",
+             install="Digital voice is optional: set GERMSDR_DIGITAL_VOICE=1 on the server and build again. See the README."),
         Spec("pocsag", "POCSAG pagers", "Pagers", "Tune to a pager channel in NFM.",
              _multimon("POCSAG512", "POCSAG1200", "POCSAG2400"), "log",
              program="multimon-ng", admin_only=True),

@@ -303,3 +303,162 @@ def acars(registration: str, flight: str, label: str, text: str, channel_hz: flo
     quiet = np.zeros(int(0.1 * rate))
     carrier = 0.5 * (1 + 0.8 * np.concatenate((quiet, sound, quiet)))
     return carrier * np.exp(2j * np.pi * channel_hz / rate * np.arange(carrier.size))
+
+
+# --- DMR (ETSI TS 102 361-1), a repeater's signal ----------------------------
+
+# Where the bits of a voice frame go: rows and columns for both bits of a symbol.
+_AMBE_W = [0, 1] * 14 + [0, 2] * 4
+_AMBE_X = [23, 10, 22, 9, 21, 8, 20, 7, 19, 6, 18, 5, 17, 4, 16, 3, 15, 2, 14, 1, 13, 0, 12, 10, 11, 9, 10, 8, 9, 7, 8, 6, 7, 5, 6, 4]
+_AMBE_Y = [0, 2] * 4 + [0, 3] * 2 + [1, 3] * 12
+_AMBE_Z = [5, 3, 4, 2, 3, 1, 2, 0, 1, 13, 0, 12, 22, 11, 21, 10, 20, 9, 19, 8, 18, 7, 17, 6, 16, 5, 15, 4, 14, 3, 13, 2, 12, 1, 11, 0]
+for _i in (23, 25, 27):  # the switch from row 1 to row 2 comes a little earlier
+    _AMBE_W[_i] = 2
+
+_BPTC_ROW = [(0, 1, 2, 3, 5, 7, 8), (1, 2, 3, 4, 6, 8, 9), (2, 3, 4, 5, 7, 9, 10), (0, 1, 2, 4, 6, 7, 10)]
+_BPTC_COLUMN = [(0, 1, 3, 5, 6), (0, 1, 2, 4, 6, 7), (0, 1, 2, 3, 5, 7, 8), (0, 2, 4, 5, 8)]
+_GOLAY_20_8 = [0x3DA, 0xD99, 0x6CD, 0x367, 0xDC6, 0xA97, 0x93E, 0x8EB]
+_QR_16_7 = [0x04F, 0x11E, 0x1B7, 0x1E2, 0x1C9, 0x0E5, 0x073]
+
+
+def _to_bits(value: int, size: int) -> list[int]:
+    return [value >> n & 1 for n in range(size - 1, -1, -1)]
+
+
+def _parity(bits: list[int], rules) -> list[int]:
+    return [sum(bits[i] for i in rule) % 2 for rule in rules]
+
+
+def _linear(bits: list[int], table: list[int], size: int) -> list[int]:
+    check = 0
+    for bit, row in zip(bits, table):
+        check ^= row if bit else 0
+    return bits + _to_bits(check, size)
+
+
+def _golay23(data: list[int]) -> list[int]:
+    value = int("".join(map(str, data)), 2) << 11
+    rest = value
+    for bit in range(22, 10, -1):
+        if rest >> bit & 1:
+            rest ^= 0xC75 << (bit - 11)
+    return _to_bits(value | rest, 23)
+
+
+def ambe_frame(data: list[int]) -> list[int]:
+    """49 bits of speech data as 72 protected bits."""
+    first = _golay23(data[:12])
+    rows = [[sum(first) % 2, *first[::-1]], [], data[24:35][::-1], data[35:49][::-1]]
+    seed = int("".join(map(str, data[:12])), 2) * 16
+    second = []
+    for bit in _golay23(data[12:24]):
+        seed = (173 * seed + 13_849) % 65_536
+        second.append(bit ^ seed >> 15)
+    rows[1] = second[::-1]
+    return [rows[r[i]][c[i]] for i in range(36) for r, c in ((_AMBE_W, _AMBE_X), (_AMBE_Y, _AMBE_Z))]
+
+
+def speech(pitch: int, gain: int, colour: int) -> list[int]:
+    """Parameters of a steady voiced sound."""
+    data = [0] * 49
+    data[0:4], data[37:40] = _to_bits(pitch, 7)[:4], _to_bits(pitch, 7)[4:]
+    data[8:12], data[36] = _to_bits(gain, 5)[:4], gain & 1
+    data[12:18] = _to_bits(colour & 63, 6)
+    return data
+
+
+def _call(target: int, source: int) -> list[int]:
+    return _to_bits(0, 24) + _to_bits(target, 24) + _to_bits(source, 24)  # clear group call
+
+
+def _bptc(data: list[int]) -> list[int]:
+    data = [0, 0, 0, *data]
+    rows = [data[11 * r : 11 * r + 11] for r in range(9)]
+    rows = [row + _parity(row, _BPTC_ROW) for row in rows]
+    columns = [list(column) for column in zip(*rows)]
+    columns = [column + _parity(column, _BPTC_COLUMN) for column in columns]
+    plain = [0] + [bit for row in zip(*columns) for bit in row]
+    sent = [0] * 196
+    for i, bit in enumerate(plain):
+        sent[i * 181 % 196] = bit
+    return sent
+
+
+def _gf_multiply(a: int, b: int) -> int:
+    out = 0
+    while b:
+        out ^= a if b & 1 else 0
+        a = a << 1 ^ (0x11D if a & 0x80 else 0)
+        b >>= 1
+    return out
+
+
+def _header(target: int, source: int, mask: int) -> list[int]:
+    text = "".join(map(str, _call(target, source)))
+    data = [int(text[i : i + 8], 2) for i in range(0, 72, 8)]
+    check = [0, 0, 0]
+    for byte in data:
+        factor = byte ^ check[0]
+        check = [check[1] ^ _gf_multiply(factor, 14), check[2] ^ _gf_multiply(factor, 56), _gf_multiply(factor, 64)]
+    return [bit for byte in [*data, *(c ^ mask for c in check)] for bit in _to_bits(byte, 8)]
+
+
+def _embedded_call(target: int, source: int) -> list[list[int]]:
+    bits = _call(target, source)
+    total = sum(int("".join(map(str, bits[i : i + 8])), 2) for i in range(0, 72, 8)) % 31
+    rows, at = [], 0
+    for r in range(7):
+        size = 11 if r < 2 else 10
+        row = bits[at : at + size] + ([total >> (6 - r) & 1] if r >= 2 else [])
+        at += size
+        rows.append(row + _parity(row, [*_BPTC_ROW, (0, 2, 5, 6, 8, 9, 10)]))
+    rows.append([sum(column) % 2 for column in zip(*rows)])
+    sent = [bit for column in zip(*rows) for bit in column]
+    return [sent[i : i + 32] for i in range(0, 128, 32)]
+
+
+def dmr(frames: list[list[int]], target: int, source: int, rate: int, colour: int = 1) -> np.ndarray:
+    """A call in slot 1 of a repeater; slot 2 is idle. 18 voice frames are 0.36 s."""
+    data_sync, voice_sync = _to_bits(0xDFF57D75DF5D, 48), _to_bits(0x755FD7DF75F7, 48)
+
+    def data_burst(kind: int, info: list[int]) -> list[int]:
+        slot = _linear(_to_bits(colour << 4 | kind, 8), _GOLAY_20_8, 12)
+        sent = _bptc(info)
+        return sent[:98] + slot[:10] + data_sync + slot[10:] + sent[98:]
+
+    def voice_burst(index: int, three: list[list[int]]) -> list[int]:
+        middle = voice_sync
+        if index:
+            start = (1, 3, 3, 2, 0)[index - 1]
+            check = _linear(_to_bits(colour << 3 | start, 7), _QR_16_7, 9)
+            piece = [0] * 32 if index == 5 else _embedded_call(target, source)[index - 1]
+            middle = check[:8] + piece + check[8:]
+        bits = [bit for frame in three for bit in ambe_frame(frame)]
+        return bits[:108] + middle + bits[108:]
+
+    fill = RNG.integers(0, 2, 96).tolist()
+    first = [data_burst(1, _header(target, source, 0x96))] * 3
+    for i in range(0, len(frames) // 18 * 18, 3):
+        first.append(voice_burst(i // 3 % 6, frames[i : i + 3]))
+    first += [data_burst(2, _header(target, source, 0x99))] * 2
+    out = []
+    places = (0, 4, 8, 12, 14, 18, 22)
+    for number, burst in enumerate(b for one in first for b in (one, data_burst(9, fill))):
+        slot = number % 2
+        status = [1, slot, 0, 0]
+        status += _parity(status, [(0, 1, 2), (1, 2, 3), (0, 1, 3)])
+        control = RNG.integers(0, 2, 24)
+        control[list(places)] = status
+        out += control.tolist() + burst
+    pairs = np.array(out).reshape(-1, 2)
+    symbols = np.array([1, 3, -1, -3])[pairs[:, 0] * 2 + pairs[:, 1]] * 648.0
+    # Root raised cosine, a fifth wider than needed, at 10 samples per symbol.
+    each = 10
+    t = np.arange(-6 * each, 6 * each + 1) / each + 1e-9
+    a = 0.2
+    shape = (np.sin(np.pi * t * (1 - a)) + 4 * a * t * np.cos(np.pi * t * (1 + a))) / (np.pi * t * (1 - (4 * a * t) ** 2))
+    train = np.zeros(symbols.size * each)
+    train[::each] = symbols
+    track = np.convolve(train, shape, "same")
+    assert rate % 48_000 == 0
+    return fm(np.repeat(track, rate // 48_000), rate)
