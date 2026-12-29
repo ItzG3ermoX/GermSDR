@@ -11,7 +11,15 @@ import {
   selectedPalette,
   setMode,
 } from './ui';
-import { binToDb, computeAutoContrast, sliderToZoom, zoomToSlider } from './view-utils';
+import {
+  binToDb,
+  computeAutoContrast,
+  FrequencyUnit,
+  frequencyToText,
+  parseFrequency,
+  sliderToZoom,
+  zoomToSlider,
+} from './view-utils';
 
 interface ApiStatus {
   instance_id?: string;
@@ -50,6 +58,10 @@ function clientApi(path: string): string {
 }
 
 const ui = getUi();
+
+const DEFAULT_FREQ_HZ = 100_800_000; // until the first status reply
+const FREQ_MIN_HZ = 500_000;
+const FREQ_MAX_HZ = 1_750_000_000;
 let renderer: WaterfallRenderer | undefined;
 let currentFft = Number(ui.fftSelect.value);
 let audio: AudioClient | undefined;
@@ -63,11 +75,11 @@ let lastSeq = 0;
 // click position on the canvas back to an absolute frequency. This is the
 // centre/rate of the on-screen SLICE (which follows the tuned signal when
 // zoomed), NOT necessarily the hardware centre.
-let lastCenterFreq = Number(ui.frequencyInput.value);
+let lastCenterFreq = DEFAULT_FREQ_HZ;
 let lastSampleRate = 2_400_000;
 // Shared hardware front-end geometry (from /api/status + /api/tune) used to
 // convert a cursor-anchored zoom into an absolute pan fraction.
-let lastHardwareCenter = Number(ui.frequencyInput.value);
+let lastHardwareCenter = DEFAULT_FREQ_HZ;
 let lastHardwareRate = 2_400_000;
 let lastBins: Uint8Array | null = null;
 
@@ -86,7 +98,7 @@ function canPanView(): boolean {
 // The absolute frequency we are actually listening to. With click-to-tune the
 // waterfall band does NOT recentre on it -- the demodulator follows it inside
 // the captured band -- so the tuned frequency can sit off-centre on screen.
-let tunedFreq = Number(ui.frequencyInput.value);
+let tunedFreq = DEFAULT_FREQ_HZ;
 
 // Debounced sender for server-side zoom/pan: scrolling fires many events, but we
 // only want to notify the backend DSP a few times per second. Uses an accumulating
@@ -203,21 +215,21 @@ interface TuneResponse {
 let tuneCount = 0;
 let tunesInFlight = 0;
 
-async function tune(): Promise<void> {
+// Apply the controls. Pass a frequency (Hz) only when it should change: moving a
+// slider must not retune the receiver.
+async function tune(freq?: number): Promise<void> {
   tuneCount += 1;
   tunesInFlight += 1;
   try {
-    await sendTune();
+    await sendTune(freq);
   } finally {
     tunesInFlight -= 1;
   }
 }
 
-async function sendTune(): Promise<void> {
-  const rawInput = ui.frequencyInput.value;
+async function sendTune(freq?: number): Promise<void> {
   const oldTunedFreq = tunedFreq;
-  // Snap BEFORE mutating the input so error recovery can restore the raw value.
-  const snapped = snapFreq(Number(rawInput));
+  const snapped = freq === undefined ? undefined : snapFreq(freq);
   const zoom = renderer?.zoom ?? 1;
   const payload = {
     freq: snapped,
@@ -232,9 +244,12 @@ async function sendTune(): Promise<void> {
     direct_sampling: Number(ui.directSamplingSelect.value),
   };
 
-  // Optimistic input update: show the snapped value immediately.
-  ui.frequencyInput.value = String(snapped);
-  tunedFreq = snapped; // instant marker update
+  // Optimistic update: move the marker and show the snapped value immediately.
+  if (snapped !== undefined) {
+    editingFrequency = false;
+    tunedFreq = snapped;
+    showFrequency();
+  }
 
   let response: Response;
   try {
@@ -246,18 +261,17 @@ async function sendTune(): Promise<void> {
   } catch (error) {
     // Network failure: roll back the optimistic input/marker like a rejected
     // tune so callers can surface the error.
-    ui.frequencyInput.value = rawInput;
     tunedFreq = oldTunedFreq;
+    showFrequency();
     throw new Error(
       `tune request failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
   if (!response.ok) {
-    // Restore the pre-snap input so the UI never shows a value the
-    // server rejected.
-    ui.frequencyInput.value = rawInput;
+    // Go back so the UI never shows a value the server rejected.
     tunedFreq = oldTunedFreq;
+    showFrequency();
     const message = await response.text();
     throw new Error(message);
   }
@@ -268,6 +282,7 @@ async function sendTune(): Promise<void> {
   // tuned frequency, which is what we mark and zoom around.
   const result = (await response.json()) as TuneResponse;
   tunedFreq = result.tuned_freq;
+  showFrequency();
   lastHardwareCenter = result.config.center_freq;
   lastHardwareRate = result.config.sample_rate;
 
@@ -305,8 +320,8 @@ async function sendTune(): Promise<void> {
 
 // Fire-and-forget tune used by sliders/checkboxes: surfaces failures in the
 // status label instead of leaving an unhandled promise rejection.
-function safeTune(): void {
-  void tune().catch((error: unknown) => {
+function safeTune(freq?: number): void {
+  void tune(freq).catch((error: unknown) => {
     ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
   });
 }
@@ -389,8 +404,7 @@ async function refreshStatus(): Promise<void> {
     // the user's settings: send them back instead of adopting the defaults.
     restoring = true;
     try {
-      ui.frequencyInput.value = String(Math.round(tunedFreq));
-      await tune();
+      await tune(tunedFreq);
       serverInstance = status.instance_id;
     } catch {
       // Not ready yet: try again on the next poll.
@@ -413,12 +427,8 @@ async function refreshStatus(): Promise<void> {
   // Keep the local tuned frequency in sync with the server (it's authoritative
   // for the listening point, which may differ from the band centre).
   if (typeof status.tuned_freq === 'number') tunedFreq = status.tuned_freq;
-  // Don't clobber the input while the user is typing in it — that caused the
-  // "frequency snaps back to the old value" behaviour. Show the tuned
-  // frequency, not the band centre.
-  if (document.activeElement !== ui.frequencyInput) {
-    ui.frequencyInput.value = String(Math.round(tunedFreq));
-  }
+  // Shows the tuned frequency, not the band centre; keeps a draft being typed.
+  showFrequency();
   ui.freqReadout.textContent = formatFrequency(tunedFreq);
   ui.modeReadout.textContent = status.config.mode.toUpperCase();
   // Bandwidth readout
@@ -728,15 +738,83 @@ function draw(): void {
   requestAnimationFrame(draw);
 }
 
-ui.tuneButton.addEventListener('click', () => {
-  void tune().catch((error: unknown) => {
-    ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
-  });
-});
+// Frequency entry: a plain number plus a kHz/MHz selector. The typed text is only
+// a draft until Enter or the tune button; leaving the field drops the draft.
+let editingFrequency = false;
 
-ui.frequencyInput.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') safeTune();
+function frequencyUnit(): FrequencyUnit {
+  return ui.frequencyUnit.value === 'kHz' ? 'kHz' : 'MHz';
+}
+
+function showFrequency(): void {
+  if (editingFrequency) return;
+  ui.frequencyInput.setCustomValidity('');
+  ui.frequencyInput.value = frequencyToText(tunedFreq, frequencyUnit());
+}
+
+function commitFrequency(): void {
+  const hz = parseFrequency(ui.frequencyInput.value, frequencyUnit());
+  if (!(hz >= FREQ_MIN_HZ && hz <= FREQ_MAX_HZ)) {
+    const unit = frequencyUnit();
+    const lo = frequencyToText(FREQ_MIN_HZ, unit);
+    const hi = frequencyToText(FREQ_MAX_HZ, unit);
+    ui.frequencyInput.setCustomValidity(`Enter a frequency from ${lo} to ${hi} ${unit}`);
+    ui.frequencyInput.reportValidity();
+    return;
+  }
+  safeTune(hz);
+}
+
+function cancelFrequencyEdit(): void {
+  editingFrequency = false;
+  showFrequency();
+}
+
+function onFrequencyBlur(event: FocusEvent): void {
+  // Moving between the number, its unit and the tune button is one edit.
+  const next = event.relatedTarget;
+  if (next === ui.frequencyInput || next === ui.frequencyUnit || next === ui.tuneButton) return;
+  cancelFrequencyEdit();
+}
+
+function onFrequencyKey(event: KeyboardEvent): void {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    commitFrequency();
+  } else if (event.key === 'Escape') {
+    cancelFrequencyEdit();
+  }
+}
+
+ui.tuneButton.addEventListener('click', commitFrequency);
+ui.frequencyInput.addEventListener('input', () => {
+  editingFrequency = true;
+  ui.frequencyInput.setCustomValidity('');
 });
+const frequencyFields: HTMLElement[] = [ui.frequencyInput, ui.frequencyUnit];
+for (const element of frequencyFields) {
+  element.addEventListener('keydown', onFrequencyKey);
+  element.addEventListener('blur', onFrequencyBlur);
+}
+ui.tuneButton.addEventListener('blur', onFrequencyBlur);
+
+const UNIT_KEY = 'germsdr.frequencyUnit';
+try {
+  if (localStorage.getItem(UNIT_KEY) === 'kHz') ui.frequencyUnit.value = 'kHz';
+} catch {
+  // Storage blocked: just start in MHz.
+}
+ui.frequencyUnit.addEventListener('change', () => {
+  // A typed draft keeps its digits ("7100", then kHz); otherwise convert.
+  ui.frequencyInput.setCustomValidity('');
+  showFrequency();
+  try {
+    localStorage.setItem(UNIT_KEY, frequencyUnit());
+  } catch {
+    // Not remembered, nothing else to do.
+  }
+});
+showFrequency();
 
 // Click-to-tune: a click on the waterfall moves the listening point to the
 // frequency under the cursor WITHOUT recentring the band -- the waterfall stays
@@ -921,21 +999,11 @@ window.addEventListener('pointerup', (event) => {
   const x01 = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
   const freq = snapFreq(canvasXToFreq(x01));
 
-  // Save for rollback before the optimistic update
-  const oldInput = ui.frequencyInput.value;
-  const oldTuned = tunedFreq;
-
   // The latest frame's centerFreq/sampleRate describe exactly the on-screen
   // slice, so canvasXToFreq maps the click linearly across it. tune() sends
   // this to the backend, which moves the listening point there (and only
   // recentres the hardware if it falls outside the captured band).
-  ui.frequencyInput.value = String(freq);
-  tunedFreq = freq; // Instant marker placement so the band cursor jumps to where you clicked without waiting for the round-trip.
-  void tune().catch((error: unknown) => {
-    ui.frequencyInput.value = oldInput;
-    tunedFreq = oldTuned;
-    ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
-  });
+  safeTune(freq);
 });
 
 window.addEventListener('pointercancel', (event) => {
@@ -1041,36 +1109,35 @@ document.querySelectorAll<HTMLButtonElement>('[data-tune-freq]').forEach((button
       ui.bwSlider.value = String(preset.default);
       updateBwReadout();
     }
-    ui.frequencyInput.value = String(freq);
-    safeTune();
+    safeTune(freq);
   });
 });
 
 ui.gainSlider.addEventListener('input', updateRangeOutputs);
-ui.gainSlider.addEventListener('change', safeTune);
+ui.gainSlider.addEventListener('change', () => safeTune());
 
 // Bandwidth slider
 ui.bwSlider.addEventListener('input', updateBwReadout);
-ui.bwSlider.addEventListener('change', safeTune);
+ui.bwSlider.addEventListener('change', () => safeTune());
 
 // Squelch slider
 ui.squelchSlider.addEventListener('input', () => {
   const v = Number(ui.squelchSlider.value);
   ui.squelchOutput.textContent = v <= -150 ? 'off' : `${v.toFixed(0)} dBFS`;
 });
-ui.squelchSlider.addEventListener('change', safeTune);
+ui.squelchSlider.addEventListener('change', () => safeTune());
 
 // PPM slider
 ui.ppmSlider.addEventListener('input', () => {
   const v = Number(ui.ppmSlider.value);
   ui.ppmOutput.textContent = v === 0 ? '0' : `${v > 0 ? '+' : ''}${v}`;
 });
-ui.ppmSlider.addEventListener('change', safeTune);
+ui.ppmSlider.addEventListener('change', () => safeTune());
 
 // RTL AGC / Bias-T / Direct sampling
-ui.rtlAgcCheck.addEventListener('change', safeTune);
-ui.biasTeeCheck.addEventListener('change', safeTune);
-ui.directSamplingSelect.addEventListener('change', safeTune);
+ui.rtlAgcCheck.addEventListener('change', () => safeTune());
+ui.biasTeeCheck.addEventListener('change', () => safeTune());
+ui.directSamplingSelect.addEventListener('change', () => safeTune());
 
 // Dragging the zoom slider drives the SAME zoom as the mouse wheel. setZoom
 // applies it, sends the view to the backend and (via onZoomChange) updates the
@@ -1087,7 +1154,7 @@ function detectDevice(): void {
   if (/Mobi|Android/i.test(navigator.userAgent)) ui.fftSelect.value = '8192';
 }
 detectDevice();
-ui.fftSelect.addEventListener('change', safeTune);
+ui.fftSelect.addEventListener('change', () => safeTune());
 ui.paletteSelect.addEventListener('change', () => renderer?.setColorMap(selectedPalette(ui.paletteSelect)));
 ui.floorSlider.addEventListener('input', updateRangeOutputs);
 ui.ceilingSlider.addEventListener('input', updateRangeOutputs);
@@ -1158,7 +1225,8 @@ ui.audioButton.addEventListener('click', async () => {
 // --------------------------------------------------------------------------
 window.addEventListener('keydown', (event) => {
   // Don't intercept when the user is typing in the frequency input
-  if (document.activeElement === ui.frequencyInput || document.activeElement === ui.snapStep) return;
+  const focused = document.activeElement;
+  if (focused === ui.frequencyInput || focused === ui.frequencyUnit || focused === ui.snapStep) return;
 
   switch (event.key) {
     case ' ':
@@ -1183,11 +1251,7 @@ window.addEventListener('keydown', (event) => {
       // Nudge frequency up by the snap step (or 1 kHz if no snap)
       event.preventDefault();
       const step = nudgeStepHz();
-      const next = Math.min(1_750_000_000, Math.round((Number(ui.frequencyInput.value) || 0) + step));
-      ui.frequencyInput.value = String(next);
-      void tune().catch((error: unknown) => {
-        ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
-      });
+      safeTune(Math.min(FREQ_MAX_HZ, Math.round(tunedFreq + step)));
       break;
     }
     case 'ArrowDown':
@@ -1195,11 +1259,7 @@ window.addEventListener('keydown', (event) => {
       // Nudge frequency down by the snap step
       event.preventDefault();
       const step = nudgeStepHz();
-      const next = Math.max(500_000, Math.min(1_750_000_000, Math.round((Number(ui.frequencyInput.value) || 0) - step)));
-      ui.frequencyInput.value = String(next);
-      void tune().catch((error: unknown) => {
-        ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
-      });
+      safeTune(Math.max(FREQ_MIN_HZ, Math.round(tunedFreq - step)));
       break;
     }
     case 'Enter':

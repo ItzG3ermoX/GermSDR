@@ -496,7 +496,7 @@ output {
   margin-bottom: 0;
 }
 
-input[type="number"],
+input:is([type='number'], [type='text']),
 select {
   width: 100%;
   min-width: 0;
@@ -509,7 +509,7 @@ select {
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-input[type="number"]:focus,
+input:is([type='number'], [type='text']):focus,
 select:focus {
   border-color: rgba(45, 217, 192, 0.65);
   box-shadow: 0 0 0 3px rgba(45, 217, 192, 0.12);
@@ -572,8 +572,11 @@ input[type="checkbox"] {
 
 .frequency-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 42px;
+  grid-template-columns: minmax(0, 1fr) 74px 42px;
   gap: 7px;
+}
+#frequencyUnit {
+  height: 42px;
 }
 #frequencyInput {
   font-family: var(--mono);

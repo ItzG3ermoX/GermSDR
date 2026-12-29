@@ -64,9 +64,13 @@
             <div class="panel-title">Tune</div>
 
             <div class="field">
-              <label class="field-label" for="frequencyInput">Frequency <span class="unit">Hz</span></label>
+              <label class="field-label" for="frequencyInput">Frequency</label>
               <div class="frequency-row">
-                <input id="frequencyInput" type="number" min="500000" max="1750000000" step="1000" value="100800000" inputmode="numeric" />
+                <input id="frequencyInput" type="text" value="100.800" inputmode="decimal" autocomplete="off" spellcheck="false" />
+                <select id="frequencyUnit" aria-label="Frequency unit">
+                  <option value="kHz">kHz</option>
+                  <option value="MHz" selected>MHz</option>
+                </select>
                 <button id="tuneButton" class="tune-btn" title="Tune" aria-label="Tune" type="button" data-lucide="radio"></button>
               </div>
             </div>

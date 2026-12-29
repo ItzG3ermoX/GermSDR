@@ -8,6 +8,7 @@ export interface UiElements {
   wfCrosshair: HTMLElement;
   wfCursorFreq: HTMLElement;
   frequencyInput: HTMLInputElement;
+  frequencyUnit: HTMLSelectElement;
   tuneButton: HTMLButtonElement;
   modeSegments: HTMLElement;
   bwSlider: HTMLInputElement;
@@ -67,6 +68,7 @@ export function getUi(): UiElements {
     wfCrosshair: byId<HTMLElement>('wfCrosshair'),
     wfCursorFreq: byId<HTMLElement>('wfCursorFreq'),
     frequencyInput: byId<HTMLInputElement>('frequencyInput'),
+    frequencyUnit: byId<HTMLSelectElement>('frequencyUnit'),
     tuneButton: byId<HTMLButtonElement>('tuneButton'),
     modeSegments: byId<HTMLElement>('modeSegments'),
     bwSlider: byId<HTMLInputElement>('bwSlider'),

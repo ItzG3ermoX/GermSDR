@@ -64,3 +64,19 @@ export function computeAutoContrast(bins: Uint8Array): { floor: number; ceiling:
   ceiling = Math.max(floor + 6, Math.min(ceiling, 0));
   return { floor, ceiling };
 }
+
+export type FrequencyUnit = 'kHz' | 'MHz';
+const UNIT_HZ: Record<FrequencyUnit, number> = { kHz: 1_000, MHz: 1_000_000 };
+
+/** Parse a typed frequency ("100.8", "100,8", "7 100") to Hz; NaN if invalid. */
+export function parseFrequency(text: string, unit: FrequencyUnit): number {
+  const clean = text.replace(/\s/g, '').replace(',', '.');
+  if (!/^(\d+\.?\d*|\.\d+)$/.test(clean)) return Number.NaN;
+  return Math.round(Number(clean) * UNIT_HZ[unit]);
+}
+
+/** Hz as an editable number in `unit`, exact to 1 Hz: 100.800 MHz, 7100 kHz. */
+export function frequencyToText(hz: number, unit: FrequencyUnit): string {
+  const text = unit === 'MHz' ? (hz / 1e6).toFixed(6) : (hz / 1e3).toFixed(3);
+  return unit === 'MHz' ? text.replace(/0{1,3}$/, '') : text.replace(/\.?0+$/, '');
+}
