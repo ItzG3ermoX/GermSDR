@@ -10,6 +10,7 @@ use rustfft::num_complex::Complex32;
 use crate::filter;
 
 pub const WBFM_IF_RATE: u32 = 300_000;
+pub const NFM_IF_RATE: u32 = 48_000;
 pub const AM_IF_RATE: u32 = 48_000;
 pub const SSB_IF_RATE: u32 = 48_000;
 const BASE_RATE: f64 = 2_400_000.0;
@@ -313,7 +314,7 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 }
 
 /// Build a configured DemodChain for `mode` at the capture rate.
-/// Mode strings: wbfm, am, usb, lsb, cw.
+/// Mode strings: wbfm, nfm, am, usb, lsb, cw.
 pub fn build_chain(
     mode: &str,
     sample_rate: u32,
@@ -327,6 +328,7 @@ pub fn build_chain(
         "usb" => 2,
         "lsb" => 3,
         "cw" => 4,
+        "nfm" => 5,
         _ => return None,
     };
     let mut chain = DemodChain::create(mode_id, sample_rate, audio_rate, bw)?;
@@ -345,6 +347,20 @@ pub fn build_chain(
             let audio_bw = bw.min(if_rate / 2 - 1000).max(1000);
             let h = filter::lowpass_hamming(if_rate, audio_bw as f64, 127);
             chain.configure_audio_filter(Some(&h));
+            configure_resampler(&mut chain, if_rate, audio_rate);
+        }
+        "nfm" => {
+            let if_rate = channelize(&mut chain, sample_rate, NFM_IF_RATE);
+            let h = filter::lowpass_hamming(if_rate, bw as f64 / 2.0, 511);
+            chain.configure_pre_filter(Some(&h));
+            // 300-3400 Hz voice band, without CTCSS tones and hiss.
+            let low = filter::lowpass_hamming(audio_rate, 300.0, 511);
+            let voice: Vec<f32> = filter::lowpass_hamming(audio_rate, 3_400.0, 511)
+                .iter()
+                .zip(&low)
+                .map(|(high, low)| high - low)
+                .collect();
+            chain.configure_audio_filter(Some(&voice));
             configure_resampler(&mut chain, if_rate, audio_rate);
         }
         "am" => {
@@ -407,6 +423,27 @@ mod tests {
                 (0..bins.len()).filter(|&i| bins[i] as i32 > max as i32 - 50).collect();
             assert!(strong[strong.len() - 1] - strong[0] <= 6, "zoom {zoom}: smeared");
         }
+    }
+
+    #[test]
+    fn nfm_demodulates_voice() {
+        let mut chain = build_chain("nfm", FS, 48_000, 12_500).unwrap();
+        let mut pcm = Vec::new();
+        for block in 0..20 {
+            let iq: Vec<Complex32> = (block * BLOCK..(block + 1) * BLOCK)
+                .map(|n| {
+                    let p = 2.0 * (2.0 * PI * 1000.0 * n as f64 / FS as f64).sin();
+                    Complex32::new(0.1 * p.cos() as f32, 0.1 * p.sin() as f32)
+                })
+                .collect();
+            pcm.extend(chain.process_block(&iq, 0.0, -160.0));
+        }
+        let tail = &pcm[pcm.len() / 2..];
+        let peak = tail.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let crossings = tail.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        let tone = crossings as f64 * 48_000.0 / tail.len() as f64;
+        assert!((0.2..0.9).contains(&peak), "peak {peak}");
+        assert!((tone - 1000.0).abs() < 10.0, "tone {tone}");
     }
 
     #[test]

@@ -52,6 +52,16 @@ export interface UiElements {
   rtlAgcCheck: HTMLInputElement;
   biasTeeCheck: HTMLInputElement;
   directSamplingSelect: HTMLSelectElement;
+  wideFilterCheck: HTMLInputElement;
+  adminButton: HTMLButtonElement;
+  adminHint: HTMLElement;
+  loginDialog: HTMLDialogElement;
+  loginForm: HTMLFormElement;
+  loginInsecure: HTMLElement;
+  loginPassword: HTMLInputElement;
+  loginError: HTMLElement;
+  loginCancel: HTMLButtonElement;
+  loginSubmit: HTMLButtonElement;
 }
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -113,6 +123,16 @@ export function getUi(): UiElements {
     rtlAgcCheck: byId<HTMLInputElement>('rtlAgcCheck'),
     biasTeeCheck: byId<HTMLInputElement>('biasTeeCheck'),
     directSamplingSelect: byId<HTMLSelectElement>('directSamplingSelect'),
+    wideFilterCheck: byId<HTMLInputElement>('wideFilterCheck'),
+    adminButton: byId<HTMLButtonElement>('adminButton'),
+    adminHint: byId<HTMLElement>('adminHint'),
+    loginDialog: byId<HTMLDialogElement>('loginDialog'),
+    loginForm: byId<HTMLFormElement>('loginForm'),
+    loginInsecure: byId<HTMLElement>('loginInsecure'),
+    loginPassword: byId<HTMLInputElement>('loginPassword'),
+    loginError: byId<HTMLElement>('loginError'),
+    loginCancel: byId<HTMLButtonElement>('loginCancel'),
+    loginSubmit: byId<HTMLButtonElement>('loginSubmit'),
   };
 }
 

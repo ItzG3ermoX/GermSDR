@@ -21,7 +21,7 @@ from .dsp import (
     demodulate,
 )
 from .protocol import make_waterfall_frame
-from .state import RadioConfig, RadioState
+from .state import RadioConfig, RadioState, View, tuner_bandwidth
 
 
 LOGGER = logging.getLogger(__name__)
@@ -101,6 +101,10 @@ class ClientSession:
     signal_strength_db: float = -160.0
     squelch_open: bool = True
     last_seen: float = field(default_factory=time.monotonic)
+    # Own waterfall window; separate DSP state because it runs in parallel
+    # with this listener's demodulator.
+    view: View = field(default_factory=View)
+    waterfall_state: DemodState = field(default_factory=DemodState)
 
 
 class SdrPipeline:
@@ -111,6 +115,7 @@ class SdrPipeline:
             gain=settings.gain,
             ppm=settings.ppm,
             fft_size=settings.fft_size,
+            wide_filter=settings.wide_filter,
         )
         self.settings = settings
         # Changes on every start, so browsers can tell the server restarted and
@@ -124,11 +129,14 @@ class SdrPipeline:
         # own frequency/mode/bandwidth/squelch.
         self.audio = BroadcastHub(max_queue=4)
         self.client_audio_hubs: dict[str, BroadcastHub] = {}
+        self.client_waterfall_hubs: dict[str, BroadcastHub] = {}
         self.sessions: dict[str, ClientSession] = {}
         # Waterfall row pacing runs in its own publisher task so sleeping
         # between rows at low hardware sample rates never stalls the DSP pump
         # (which would delay audio frames and cause worklet underruns/grain).
-        self._waterfall_frames: asyncio.Queue[tuple[float, bytes]] = asyncio.Queue(maxsize=64)
+        self._waterfall_frames: asyncio.Queue[
+            tuple[float, list[tuple[BroadcastHub, bytes]]]
+        ] = asyncio.Queue(maxsize=64)
         self._waterfall_task: asyncio.Task[None] | None = None
         self.demod_state = DemodState()
         self.source: CaptureSource = build_capture_source(self.ring, self.state, settings)
@@ -161,6 +169,7 @@ class SdrPipeline:
             session = self.sessions.get(client_id)
             if session is not None:
                 session.demod_state = DemodState()
+                session.waterfall_state = DemodState()
                 session.last_seen = time.monotonic()
             self._purge_idle_sessions()
 
@@ -204,6 +213,64 @@ class SdrPipeline:
         self.state.set_tune_offset(0.0)
         for session in self.sessions.values():
             session.offset_hz = 0.0
+            session.view.set_pan(0.5)
+
+    def others_connected(self, cid: str | None) -> bool:
+        return any(client != cid for client in self._client_refs)
+
+    def reach_hz(self) -> float:
+        """How far from the centre a station still comes in at full strength."""
+        config = self.state.snapshot()
+        band_edge = 0.45 * config.sample_rate
+        if not getattr(self.source, "has_tuner_filter", False):
+            return band_edge
+        return min(band_edge, tuner_bandwidth(config.sample_rate, config.wide_filter) / 2 - 100_000)
+
+    def set_client_view(
+        self,
+        cid: str,
+        zoom: float | None = None,
+        pan: float | None = None,
+        pan_hz: float | None = None,
+        may_retune: bool = False,
+    ) -> None:
+        """Move one browser's waterfall window; the others keep theirs."""
+        # Convert everything first: a bad value must not change half the view.
+        zoom, pan, pan_hz = (None if v is None else float(v) for v in (zoom, pan, pan_hz))
+        session = self.get_session(cid)
+        if zoom is not None:
+            tuned = self.state.snapshot().center_freq + session.offset_hz
+            session.view.set_zoom(zoom, self.state.pan_for(tuned))
+        if pan_hz is not None:
+            if session.view.zoom > 1.0:
+                session.view.set_pan(self.state.pan_for(pan_hz))
+            elif may_retune and self.state.scroll_band_to(pan_hz):
+                self.reset_client_offsets()
+        elif pan is not None:
+            session.view.set_pan(pan)
+
+    def subscribe_client_waterfall(
+        self, cid: str
+    ) -> tuple[BroadcastHub, asyncio.Queue[bytes | None]]:
+        self.get_session(cid)
+        hub = self.client_waterfall_hubs.get(cid)
+        if hub is None:
+            hub = BroadcastHub(max_queue=2, drop_newest=True)
+            self.client_waterfall_hubs[cid] = hub
+        return hub, hub.subscribe()
+
+    def release_client_waterfall(
+        self, cid: str, hub: BroadcastHub, queue: asyncio.Queue[bytes | None]
+    ) -> None:
+        hub.unsubscribe(queue)
+        if hub.client_count == 0 and self.client_waterfall_hubs.get(cid) is hub:
+            del self.client_waterfall_hubs[cid]
+
+    @property
+    def waterfall_client_count(self) -> int:
+        return self.waterfall.client_count + sum(
+            hub.client_count for hub in self.client_waterfall_hubs.values()
+        )
 
     def subscribe_client_audio(self, cid: str) -> tuple[BroadcastHub, asyncio.Queue[bytes | None]]:
         hub = self.client_audio_hubs.get(cid)
@@ -268,7 +335,7 @@ class SdrPipeline:
             "running": self.running,
             "ring_depth": self.ring.depth,
             "dropped_blocks": self.ring.dropped_blocks,
-            "waterfall_clients": self.waterfall.client_count,
+            "waterfall_clients": self.waterfall_client_count,
             "audio_clients": audio_clients,
             # Shared RF front-end (hardware centre/rate/gain), but each browser
             # has its own listening frequency/mode/bandwidth/squelch.
@@ -312,10 +379,11 @@ class SdrPipeline:
     async def _waterfall_publisher(self) -> None:
         """Publish paced waterfall rows without blocking the audio/DSP pump."""
         while True:
-            delay, payload = await self._waterfall_frames.get()
+            delay, row = await self._waterfall_frames.get()
             if delay > 0.0:
                 await asyncio.sleep(delay)
-            self.waterfall.publish(payload)
+            for hub, payload in row:
+                hub.publish(payload)
 
     def _log_dsp_error(self, what: str) -> None:
         """Log the current exception, at most once per 5 s (blocks repeat it)."""
@@ -416,7 +484,7 @@ class SdrPipeline:
                     # (zoom-independent, reflects only the tuned signal).
                     self._signal_strength_db = self.demod_state.last_signal_power_db
                     self._squelch_open = self.demod_state.squelch_open
-            elif self.waterfall.client_count:
+            elif self.waterfall_client_count:
                 # No active audio path: measure signal power from the raw
                 # capture block. This includes the full captured band, so it
                 # will read higher than the channelized IF measurement used
@@ -431,7 +499,7 @@ class SdrPipeline:
             # ALL of it even on failure: a leftover worker must never share
             # state with the next block.
             jobs = [self._demodulate_client(iq, config, cid, hub) for cid, hub in client_audio]
-            if self.waterfall.client_count and iq.size:
+            if self.waterfall_client_count and iq.size:
                 jobs.append(self._render_waterfall(iq, config, target_row_rate))
             for result in await asyncio.gather(*jobs, return_exceptions=True):
                 if isinstance(result, BaseException):
@@ -462,73 +530,67 @@ class SdrPipeline:
         session.signal_strength_db = session.demod_state.last_signal_power_db
         session.squelch_open = session.demod_state.squelch_open
 
-    async def _render_waterfall(
-        self, iq: np.ndarray, config: RadioConfig, target_row_rate: float
-    ) -> None:
+    async def _render_waterfall(self, iq: np.ndarray, config: RadioConfig, row_rate: float) -> None:
+        """Render this block for every distinct view and queue it for publishing.
+
+        Everyone looking at the whole band shares one picture. A zoomed browser
+        has its own window and its own high-resolution accumulator.
+        """
+        views: list[tuple[list[BroadcastHub], float, float, DemodState]] = []
+        whole_band: list[BroadcastHub] = []
         zoom, pan = self.state.view
+        if self.waterfall.client_count:
+            if zoom > 1.0:
+                views.append(([self.waterfall], zoom, pan, self.demod_state))
+            else:
+                whole_band.append(self.waterfall)
+        for cid, hub in self.client_waterfall_hubs.items():
+            session = self.get_session(cid)
+            if session.view.zoom > 1.0:
+                views.append(([hub], session.view.zoom, session.view.pan, session.waterfall_state))
+            else:
+                whole_band.append(hub)
+        if whole_band:
+            views.append((whole_band, 1.0, 0.5, self.demod_state))
 
-        # How many rows this block should yield to hold the target rate.
-        # Round UP (ceil) so a block spanning >1 row period is never under-
-        # sampled into a single row (e.g. a 55 ms block at 1.2 MHz would
-        # round to 1 -> only ~18 rows/s and slightly chunky; ceil -> 2).
+        # Split a long block (low sample rate) into several rows. Rounding up
+        # keeps the target row rate; the cap bounds the work.
         block_seconds = iq.size / max(1.0, float(config.sample_rate))
-        rows = math.ceil(block_seconds * target_row_rate - 1e-6)
-        rows = max(1, min(rows, 16))  # never explode work on a slow block
-        win = iq.size // rows
+        rows = max(1, min(math.ceil(block_seconds * row_rate - 1e-6), 16))
+        edges = [r * (iq.size // rows) for r in range(rows)] + [iq.size]
+        first_seq = self._seq
+        self._seq = (self._seq + rows) & 0xFFFFFFFF
 
-        # PACING: a slow (low-rate / deep-zoom) block represents a long
-        # span of real time but we compute all its sub-rows in a few ms.
-        # Publishing them back-to-back makes the waterfall lurch forward
-        # several rows then freeze until the next block (~262 ms at
-        # 0.25 MHz) -- which reads as "rows come slowly". Spread the rows
-        # across (slightly less than) the block's real duration so they
-        # stream out smoothly at the target rate. Pace to 90% so we always
-        # finish before the next block is ready (never fall behind).
-        row_interval = (block_seconds * 0.9 / rows) if rows > 1 else 0.0
-
-        # Batch all row FFTs in ONE worker hop (not N): one to_thread
-        # call instead of up to 16 keeps the default thread pool from
-        # thrashing and preserves accumulator order (sequential in
-        # the worker). Pacing sleeps stay in the event loop.
-        chunks = [
-            iq[r * win : iq.size if r == rows - 1 else (r + 1) * win]
-            for r in range(rows)
-        ]
-        fft_size = config.fft_size
-        sr = config.sample_rate
-        cf = config.center_freq
-        demod = self.demod_state
-
-        def _compute_all() -> list[tuple[np.ndarray, float, float]]:
-            out: list[tuple[np.ndarray, float, float]] = []
-            for ch in chunks:
-                out.append(
-                    compute_waterfall_zoom(
-                        ch, fft_size, sr, cf,
-                        zoom=zoom, pan=pan, state=demod,
-                    )
+        def render(zoom: float, pan: float, state: DemodState) -> list[bytes]:
+            frames = []
+            for r in range(rows):
+                bins, center, rate = compute_waterfall_zoom(
+                    iq[edges[r] : edges[r + 1]],
+                    config.fft_size, config.sample_rate, config.center_freq,
+                    zoom=zoom, pan=pan, state=state,
                 )
-            return out
+                # The header describes the visible slice, so the browser's ruler
+                # and click-to-tune match what is on screen.
+                shown = dataclasses.replace(
+                    config, center_freq=int(round(center)), sample_rate=int(round(rate))
+                )
+                frames.append(make_waterfall_frame((first_seq + r) & 0xFFFFFFFF, shown, bins))
+            return frames
 
-        computed = await asyncio.to_thread(_compute_all)
+        results = await asyncio.gather(
+            *(asyncio.to_thread(render, zoom, pan, state) for _hubs, zoom, pan, state in views),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
-        for r, (bins, slice_center, slice_rate) in enumerate(computed):
-            # Header carries the *slice* centre/rate so the client's freq
-            # math (ruler, click-to-tune) describes exactly what's on screen.
-            frame_config = dataclasses.replace(
-                config,
-                center_freq=int(round(slice_center)),
-                sample_rate=int(round(slice_rate)),
-            )
-            payload = make_waterfall_frame(self._seq, frame_config, bins)
-            self._seq = (self._seq + 1) & 0xFFFFFFFF
-            delay = row_interval if r > 0 else 0.0
-            try:
-                self._waterfall_frames.put_nowait((delay, payload))
-            except asyncio.QueueFull:
-                # Publisher fell behind: drop the oldest pending row so
-                # the waterfall stays real-time instead of lagging.
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    self._waterfall_frames.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    self._waterfall_frames.put_nowait((delay, payload))
+        # The rows of one block are computed at once but cover its whole
+        # duration: spread them out (90 %, to finish before the next block).
+        interval = block_seconds * 0.9 / rows if rows > 1 else 0.0
+        for r in range(rows):
+            row = [(hub, frames[r]) for (hubs, *_), frames in zip(views, results) for hub in hubs]
+            if self._waterfall_frames.full():
+                # Publisher fell behind: drop the oldest row to stay real-time.
+                self._waterfall_frames.get_nowait()
+            self._waterfall_frames.put_nowait((interval if r else 0.0, row))

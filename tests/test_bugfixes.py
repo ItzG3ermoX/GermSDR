@@ -297,10 +297,11 @@ def test_dsp_failure_does_not_stop_the_server():
             await asyncio.wait_for(good.get(), 5)
             assert bad.empty()
             # A failure outside one listener's audio: the whole loop restarts.
-            real, pipeline.state._pan = pipeline.state._pan, None
-            pipeline.state._zoom = 2.0
+            view = pipeline.state._view
+            real, view.pan = view.pan, None
+            view.zoom = 2.0
             await asyncio.sleep(0.3)
-            pipeline.state._pan = real
+            view.pan = real
             pipeline.get_session("bad").demod_bw = 15_000
             for queue in (bad, good, rows):
                 while not queue.empty():
@@ -383,11 +384,11 @@ def test_malformed_view_messages_do_not_drop_or_leak_the_client():
                 ws.send_text(text)
             ws.send_text('{"zoom":4}')
             deadline = time.monotonic() + 5
-            while pipeline.state.view[0] != 4 and time.monotonic() < deadline:
+            while pipeline.get_session("a").view.zoom != 4 and time.monotonic() < deadline:
                 ws.receive_bytes()
-            assert pipeline.state.view[0] == 4
+            assert pipeline.get_session("a").view.zoom == 4
         deadline = time.monotonic() + 5
-        while pipeline.waterfall.client_count and time.monotonic() < deadline:
+        while pipeline.waterfall_client_count and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert pipeline.waterfall.client_count == 0
+        assert pipeline.waterfall_client_count == 0
         assert pipeline.unique_client_count == 0

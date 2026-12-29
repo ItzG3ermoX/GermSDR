@@ -3,16 +3,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .auth import COOKIE_NAME, SESSION_SECONDS, AdminAuth, TooManyAttempts, is_https
 from .config import Settings
 from .pipeline import SdrPipeline
 from .state import (
@@ -24,6 +26,18 @@ from .state import (
 )
 
 
+LOGGER = logging.getLogger(__name__)
+
+# Shared by everyone, so only the admin may change them.
+HARDWARE_FIELDS = (
+    "gain", "ppm", "fft_size", "rtl_agc", "bias_tee", "direct_sampling", "wide_filter",
+)
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(max_length=1_000)
+
+
 class TuneRequest(BaseModel):
     freq: int | None = Field(
         default=None,
@@ -31,7 +45,7 @@ class TuneRequest(BaseModel):
         le=RadioState.TUNE_MAX_HZ,
         description="Center frequency in Hz",
     )
-    mode: str | None = Field(default=None, description="wbfm, am, usb, lsb, or cw")
+    mode: str | None = Field(default=None, description="wbfm, nfm, am, usb, lsb, or cw")
     gain: str | float | None = Field(default=None, description="'auto' or gain in dB")
     ppm: float | None = Field(default=None, description="Frequency correction in PPM")
     fft_size: int | None = Field(default=None, description="Requested waterfall FFT size")
@@ -40,11 +54,18 @@ class TuneRequest(BaseModel):
     rtl_agc: bool | None = Field(default=None, description="RTL-SDR hardware AGC")
     bias_tee: bool | None = Field(default=None, description="Bias-T enable")
     direct_sampling: int | None = Field(default=None, ge=0, le=2, description="Direct sampling mode: 0=off, 1=I, 2=Q")
+    wide_filter: bool | None = Field(default=None, description="Tuner filter covers the whole band")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     pipeline = SdrPipeline(settings)
+    auth = AdminAuth(settings.admin_password)
+    if not auth.login_available:
+        LOGGER.warning(
+            "SDR_ADMIN_PASSWORD is not set: only a browser on this computer "
+            "(http://localhost) can control the receiver"
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -64,168 +85,140 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "running": pipeline.running}
 
     @app.get("/api/status")
-    async def status(cid: str | None = None) -> dict[str, object]:
-        return pipeline.status_for(cid)
+    async def status(request: Request, cid: str | None = None) -> dict[str, object]:
+        return {
+            **pipeline.status_for(cid),
+            "admin": auth.is_admin(request),
+            "login_available": auth.login_available,
+        }
 
-    def _tune_legacy(req: TuneRequest) -> dict[str, object]:
-        """Global/shared tune used when no ?cid= is supplied (old clients)."""
-        current = pipeline.state.snapshot()
-        recentered = False
-        # Click-to-tune: if the requested frequency falls inside the captured
-        # band we just move the listening point (tune offset) and leave the
-        # hardware centre -- and therefore the waterfall -- exactly where it
-        # is. Only when the target is outside the band (or close enough to the
-        # edge that the demod passband would clip) do we retune the hardware.
-        if req.freq is not None:
-            offset = float(req.freq) - float(current.center_freq)
-            edge = 0.45 * float(current.sample_rate)
-            if abs(offset) <= edge:
-                pipeline.state.set_tune_offset(offset)
-                config = pipeline.state.update(
-                    center_freq=None,
-                    mode=req.mode,
-                    gain=req.gain,
-                    ppm=req.ppm,
-                    fft_size=req.fft_size,
-                    demod_bw=req.demod_bw,
-                    squelch=req.squelch,
-                    rtl_agc=req.rtl_agc,
-                    bias_tee=req.bias_tee,
-                    direct_sampling=req.direct_sampling,
-                )
-            else:
-                config = pipeline.state.update(
-                    center_freq=int(req.freq),
-                    mode=req.mode,
-                    gain=req.gain,
-                    ppm=req.ppm,
-                    fft_size=req.fft_size,
-                    demod_bw=req.demod_bw,
-                    squelch=req.squelch,
-                    rtl_agc=req.rtl_agc,
-                    bias_tee=req.bias_tee,
-                    direct_sampling=req.direct_sampling,
-                )
-                pipeline.reset_client_offsets()
-                recentered = True
-        else:
+    def _new_center(freq: int, cid: str | None, admin: bool) -> int | None:
+        """New hardware centre needed to receive ``freq``, None to stay.
+
+        Inside the captured band only the listening point moves. The admin,
+        while alone, also gets the band recentred for a station the tuner filter
+        weakens; with others connected that would throw them off their stations.
+        """
+        distance = abs(freq - pipeline.state.snapshot().center_freq)
+        if distance > 0.45 * pipeline.state.snapshot().sample_rate:
+            if not admin:
+                raise HTTPException(403, "That is outside the received band; only the admin can move it")
+            return freq
+        if admin and distance > pipeline.reach_hz() and not pipeline.others_connected(cid):
+            return freq
+        return None
+
+    def _tune(cid: str | None, req: TuneRequest, admin: bool) -> dict[str, object]:
+        hardware = {name: getattr(req, name) for name in HARDWARE_FIELDS}
+        if not admin and any(value is not None for value in hardware.values()):
+            raise HTTPException(403, "Only the admin can change the receiver settings")
+        center = None if req.freq is None else _new_center(req.freq, cid, admin)
+
+        if cid is None:
+            # Old clients without an id share one listening state.
             config = pipeline.state.update(
-                center_freq=None,
-                mode=req.mode,
-                gain=req.gain,
-                ppm=req.ppm,
-                fft_size=req.fft_size,
-                demod_bw=req.demod_bw,
-                squelch=req.squelch,
-                rtl_agc=req.rtl_agc,
-                bias_tee=req.bias_tee,
-                direct_sampling=req.direct_sampling,
+                center_freq=center, mode=req.mode, demod_bw=req.demod_bw,
+                squelch=req.squelch, **hardware,
+            )
+        else:
+            # Check the whole request before storing any part of it.
+            session = pipeline.get_session(cid)
+            mode = session.mode if req.mode is None else req.mode.lower()
+            if mode not in VALID_MODES:
+                raise ValueError(f"mode must be one of: {', '.join(sorted(VALID_MODES))}")
+            bandwidth = session.demod_bw
+            if req.demod_bw is not None:
+                bandwidth = req.demod_bw
+            elif mode != session.mode:
+                bandwidth = default_bandwidth(mode)
+            preset = BANDWIDTH_PRESETS[mode]
+            squelch = session.squelch if req.squelch is None else validate_squelch(req.squelch)
+            config = pipeline.state.update(center_freq=center, **hardware)
+            session.mode = mode
+            session.demod_bw = max(preset["min"], min(preset["max"], bandwidth))
+            session.squelch = squelch
+
+        if center is not None:
+            pipeline.reset_client_offsets()  # the band moved for everyone
+        elif req.freq is not None:
+            offset = float(req.freq - config.center_freq)
+            if cid is None:
+                pipeline.state.set_tune_offset(offset)
+            else:
+                session.offset_hz = offset
+                session.view.follow(pipeline.state.pan_for(req.freq))
+
+        if cid is None:
+            offset = pipeline.state.tune_offset
+        else:
+            offset = session.offset_hz
+            config = dataclasses.replace(
+                config, mode=session.mode, demod_bw=session.demod_bw, squelch=session.squelch
             )
         return {
             "ok": True,
             "config": config.as_dict(),
-            "tuned_freq": pipeline.state.tuned_freq,
-            "tune_offset": pipeline.state.tune_offset,
-            "recentered": recentered,
-        }
-
-    def _tune_client(cid: str, req: TuneRequest) -> dict[str, object]:
-        """Per-browser tune: listening settings live in the client session;
-        only hardware/control fields (and out-of-band retunes) are global."""
-        current = pipeline.state.snapshot()
-        session = pipeline.get_session(cid)
-        next_mode = req.mode.lower() if req.mode is not None else session.mode
-        if next_mode not in VALID_MODES:
-            allowed = ", ".join(sorted(VALID_MODES))
-            raise ValueError(f"mode must be one of: {allowed}")
-        if req.demod_bw is not None:
-            next_bw = int(req.demod_bw)
-        elif req.mode is not None and next_mode != session.mode:
-            next_bw = default_bandwidth(next_mode)
-        else:
-            next_bw = session.demod_bw
-        preset = BANDWIDTH_PRESETS[next_mode]
-        next_bw = max(preset["min"], min(preset["max"], next_bw))
-        next_squelch = session.squelch if req.squelch is None else validate_squelch(req.squelch)
-
-        recentered = False
-        new_center: int | None = None
-        new_offset = session.offset_hz
-        if req.freq is not None:
-            offset = float(req.freq) - float(current.center_freq)
-            edge = 0.45 * float(current.sample_rate)
-            if abs(offset) <= edge:
-                half = float(current.sample_rate) / 2.0
-                new_offset = max(-half, min(half, offset))
-            else:
-                new_center = int(req.freq)
-                new_offset = 0.0
-                recentered = True
-
-        # Shared hardware/control fields are validated + stored in RadioState.
-        config = pipeline.state.update(
-            center_freq=new_center,
-            gain=req.gain,
-            ppm=req.ppm,
-            fft_size=req.fft_size,
-            rtl_agc=req.rtl_agc,
-            bias_tee=req.bias_tee,
-            direct_sampling=req.direct_sampling,
-        )
-        if recentered:
-            # Hardware centre moved for everyone: every client's band moved.
-            pipeline.reset_client_offsets()
-            new_offset = 0.0
-
-        session.mode = next_mode
-        session.demod_bw = next_bw
-        session.squelch = next_squelch
-        session.offset_hz = new_offset
-        display_config = dataclasses.replace(
-            config,
-            mode=session.mode,
-            demod_bw=session.demod_bw,
-            squelch=session.squelch,
-        )
-        return {
-            "ok": True,
-            "config": display_config.as_dict(),
-            "tuned_freq": float(config.center_freq) + session.offset_hz,
-            "tune_offset": session.offset_hz,
-            "recentered": recentered,
+            "tuned_freq": float(config.center_freq) + offset,
+            "tune_offset": offset,
+            "recentered": center is not None,
         }
 
     @app.post("/api/tune")
-    async def tune(req: TuneRequest, cid: str | None = None) -> dict[str, object]:
+    async def tune(req: TuneRequest, request: Request, cid: str | None = None) -> dict[str, object]:
         try:
-            if cid is None:
-                return _tune_legacy(req)
-            return _tune_client(cid, req)
+            return _tune(cid, req, auth.is_admin(request))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/login")
+    async def login(req: LoginRequest, request: Request, response: Response) -> dict[str, bool]:
+        if not auth.login_available:
+            raise HTTPException(403, "Set SDR_ADMIN_PASSWORD on the server to enable the admin login")
+        peer = request.client.host if request.client else ""
+        try:
+            token = auth.login(peer, req.password)
+        except TooManyAttempts:
+            raise HTTPException(429, "Too many attempts, try again in a minute") from None
+        if token is None:
+            raise HTTPException(401, "Wrong password")
+        response.set_cookie(
+            COOKIE_NAME, token, max_age=SESSION_SECONDS, path="/",
+            httponly=True, samesite="strict", secure=is_https(request),
+        )
+        return {"admin": True}
+
+    @app.post("/api/logout")
+    async def logout(response: Response) -> dict[str, bool]:
+        response.delete_cookie(COOKIE_NAME, path="/")
+        return {"admin": False}
 
     @app.websocket("/ws/waterfall")
     async def ws_waterfall(ws: WebSocket) -> None:
         await ws.accept()
-        client_key = ws.query_params.get("cid") or uuid4().hex
+        cid = ws.query_params.get("cid")
+        client_key = cid or uuid4().hex
+        admin = auth.is_admin(ws)
         pipeline.register_client(client_key)
-        queue = pipeline.waterfall.subscribe()
+        if cid is not None:
+            hub, queue = pipeline.subscribe_client_waterfall(cid)
+        else:
+            hub, queue = pipeline.waterfall, pipeline.waterfall.subscribe()
 
         async def receive_view() -> None:
             # Client sends {"zoom": float, "pan": float, "pan_hz": float} as JSON
             # text to drive server-side zoom/pan. pan_hz (absolute view-centre
-            # frequency) comes from drag-to-pan. Last-writer-wins; no ack needed.
+            # frequency) comes from drag-to-pan. No ack needed.
             while True:
                 try:
                     msg = await ws.receive_json()
                     if not isinstance(msg, dict):
                         continue
+                    view = {name: msg.get(name) for name in ("zoom", "pan", "pan_hz")}
+                    if cid is not None:
+                        pipeline.set_client_view(cid, **view, may_retune=admin)
+                        continue
                     before_center = pipeline.state.snapshot().center_freq
-                    pipeline.state.set_view(
-                        zoom=msg.get("zoom"),
-                        pan=msg.get("pan"),
-                        pan_hz=msg.get("pan_hz"),
-                    )
+                    pipeline.state.set_view(**view, may_retune=admin)
                     if pipeline.state.snapshot().center_freq != before_center:
                         pipeline.reset_client_offsets()
                 except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
@@ -262,7 +255,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pass
         finally:
             # Unsubscribe first, so nothing below can leave a ghost client.
-            pipeline.waterfall.unsubscribe(queue)
+            if cid is not None:
+                pipeline.release_client_waterfall(cid, hub, queue)
+            else:
+                hub.unsubscribe(queue)
             pipeline.unregister_client(client_key)
             receiver.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

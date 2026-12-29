@@ -33,6 +33,8 @@ pub struct RadioConfig {
     pub rtl_agc: bool,
     pub bias_tee: bool,
     pub direct_sampling: i32,
+    /// Tuner filter covers the whole captured band.
+    pub wide_filter: bool,
 }
 
 impl RadioConfig {
@@ -51,6 +53,7 @@ impl RadioConfig {
             rtl_agc: false,
             bias_tee: false,
             direct_sampling: 0,
+            wide_filter: false,
         }
     }
 }
@@ -66,6 +69,7 @@ pub struct BandwidthPreset {
 pub fn bandwidth_preset(mode: &str) -> BandwidthPreset {
     match mode {
         "wbfm" => BandwidthPreset { min: 5_000, max: 15_000, default: 15_000, step: 1_000 },
+        "nfm" => BandwidthPreset { min: 6_000, max: 25_000, default: 12_500, step: 500 },
         "am" => BandwidthPreset { min: 1_000, max: 20_000, default: 5_000, step: 500 },
         "usb" | "lsb" => BandwidthPreset { min: 200, max: 8_000, default: 3_000, step: 100 },
         "cw" => BandwidthPreset { min: 50, max: 2_000, default: 500, step: 50 },
@@ -75,7 +79,7 @@ pub fn bandwidth_preset(mode: &str) -> BandwidthPreset {
 
 pub fn bandwidth_presets_json() -> Value {
     let mut map = serde_json::Map::new();
-    for mode in ["wbfm", "am", "usb", "lsb", "cw"] {
+    for mode in ["wbfm", "nfm", "am", "usb", "lsb", "cw"] {
         let p = bandwidth_preset(mode);
         map.insert(
             mode.to_string(),
@@ -155,6 +159,40 @@ pub struct TuneRequest {
     pub rtl_agc: Option<bool>,
     pub bias_tee: Option<bool>,
     pub direct_sampling: Option<i64>,
+    pub wide_filter: Option<bool>,
+}
+
+impl TuneRequest {
+    /// Settings shared by everyone, so only the admin may change them.
+    fn touches_hardware(&self) -> bool {
+        self.gain.is_some()
+            || self.ppm.is_some()
+            || self.fft_size.is_some()
+            || self.rtl_agc.is_some()
+            || self.bias_tee.is_some()
+            || self.direct_sampling.is_some()
+            || self.wide_filter.is_some()
+    }
+}
+
+pub enum TuneError {
+    AdminOnly(&'static str),
+    Invalid(String),
+}
+
+impl From<String> for TuneError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+/// Analog filter width of the tuner in Hz.
+pub fn tuner_bandwidth(sample_rate: u32, wide_filter: bool) -> u32 {
+    if wide_filter {
+        sample_rate
+    } else {
+        sample_rate.min(1_500_000).max(600_000)
+    }
 }
 
 impl Shared {
@@ -269,6 +307,10 @@ impl Shared {
         self.clients.lock().unwrap().len()
     }
 
+    fn others_connected(&self, cid: Option<&str>) -> bool {
+        self.clients.lock().unwrap().keys().any(|id| Some(id.as_str()) != cid)
+    }
+
     pub fn set_source_name(&self, name: &str) {
         *self.source_name.write().unwrap() = name.to_string();
     }
@@ -376,7 +418,12 @@ impl Shared {
         &self,
         cid: Option<&str>,
         req: &TuneRequest,
-    ) -> Result<(RadioConfig, bool, f64), String> {
+        admin: bool,
+    ) -> Result<(RadioConfig, bool, f64), TuneError> {
+        if !admin && req.touches_hardware() {
+            return Err(TuneError::AdminOnly("Only the admin can change the receiver settings"));
+        }
+        let alone = !self.others_connected(cid);
         let mut inner = self.inner.write().unwrap();
         let cur = inner.config.clone();
 
@@ -398,23 +445,23 @@ impl Shared {
 
         if let Some(freq) = req.freq {
             if !(TUNE_MIN_HZ..=TUNE_MAX_HZ).contains(&freq) {
-                return Err(format!(
+                return Err(TuneError::Invalid(format!(
                     "center_freq must be between {} and {} Hz",
                     TUNE_MIN_HZ, TUNE_MAX_HZ
-                ));
+                )));
             }
         }
         let next_mode = match &req.mode {
             Some(m) => m.to_lowercase(),
             None => base_mode.clone(),
         };
-        if !["wbfm", "am", "usb", "lsb", "cw"].contains(&next_mode.as_str()) {
-            return Err("mode must be one of: am, cw, lsb, usb, wbfm".to_string());
+        if !["wbfm", "nfm", "am", "usb", "lsb", "cw"].contains(&next_mode.as_str()) {
+            return Err(TuneError::Invalid("mode must be one of: am, cw, lsb, nfm, usb, wbfm".to_string()));
         }
         let next_fft = match req.fft_size {
             Some(f) => {
                 if !VALID_FFT_SIZES.contains(&f) {
-                    return Err("fft_size must be one of: 2048, 4096, 8192, 16384, 32768".to_string());
+                    return Err(TuneError::Invalid("fft_size must be one of: 2048, 4096, 8192, 16384, 32768".to_string()));
                 }
                 f as usize
             }
@@ -429,7 +476,7 @@ impl Shared {
                 } else {
                     let gv: f64 = sl.parse().map_err(|_| format!("gain must be 'auto' or dB, got {:?}", s))?;
                     if !(-10.0..=60.0).contains(&gv) {
-                        return Err(format!("gain {} dB out of range (-10..60)", gv));
+                        return Err(TuneError::Invalid(format!("gain {} dB out of range (-10..60)", gv)));
                     }
                     s.clone()
                 }
@@ -439,18 +486,18 @@ impl Shared {
                 if gv == -1.0 {
                     "auto".to_string()
                 } else if !(-10.0..=60.0).contains(&gv) {
-                    return Err(format!("gain {} dB out of range (-10..60)", gv));
+                    return Err(TuneError::Invalid(format!("gain {} dB out of range (-10..60)", gv)));
                 } else {
                     n.to_string()
                 }
             }
-            Some(_) => return Err("gain must be 'auto' or a number in dB".to_string()),
+            Some(_) => return Err(TuneError::Invalid("gain must be 'auto' or a number in dB".to_string())),
         };
 
         let next_bw = match req.demod_bw {
             Some(b) => {
                 if !(50..=250_000).contains(&b) {
-                    return Err("demod_bw must be between 50 and 250000".to_string());
+                    return Err(TuneError::Invalid("demod_bw must be between 50 and 250000".to_string()));
                 }
                 b
             }
@@ -470,12 +517,12 @@ impl Shared {
         let next_bias = req.bias_tee.unwrap_or(cur.bias_tee);
         let next_direct = match req.direct_sampling {
             Some(d) if (0..=2).contains(&d) => d as i32,
-            Some(_) => return Err("direct_sampling must be 0, 1 or 2".to_string()),
+            Some(_) => return Err(TuneError::Invalid("direct_sampling must be 0, 1 or 2".to_string())),
             None => cur.direct_sampling,
         };
         let next_ppm = req.ppm.unwrap_or(cur.ppm);
         if next_ppm.abs() > PPM_LIMIT {
-            return Err(format!("ppm must be between -{PPM_LIMIT} and {PPM_LIMIT}"));
+            return Err(TuneError::Invalid(format!("ppm must be between -{PPM_LIMIT} and {PPM_LIMIT}")));
         }
 
         let mut recentered = false;
@@ -484,7 +531,19 @@ impl Shared {
         if let Some(freq) = req.freq {
             let offset = freq as f64 - cur.center_freq as f64;
             let edge = 0.45 * cur.sample_rate as f64;
-            if offset.abs() <= edge {
+            if offset.abs() > edge && !admin {
+                return Err(TuneError::AdminOnly(
+                    "That is outside the received band; only the admin can move it",
+                ));
+            }
+            // Alone, the admin also gets the band recentred for a station the
+            // tuner filter weakens; it would throw other listeners off theirs.
+            let reach = if admin && alone && self.source_name() == "rtl-sdr" {
+                edge.min(tuner_bandwidth(cur.sample_rate, cur.wide_filter) as f64 / 2.0 - 100_000.0)
+            } else {
+                edge
+            };
+            if offset.abs() <= reach {
                 // Click-to-tune inside the captured band: keep the hardware
                 // centre, just move the listening point.
                 new_offset = offset.clamp(-(cur.sample_rate as f64) / 2.0, cur.sample_rate as f64 / 2.0);
@@ -510,6 +569,7 @@ impl Shared {
             rtl_agc: next_rtl_agc,
             bias_tee: next_bias,
             direct_sampling: next_direct,
+            wide_filter: req.wide_filter.unwrap_or(cur.wide_filter),
         };
         let cfg = inner.config.clone();
 

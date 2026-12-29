@@ -6,12 +6,14 @@
 //!   * per-client DSP worker thread for audio (independent demod chain state)
 //!   * simulated IQ source by default, RTL-SDR via librtlsdr when available
 
+mod auth;
 mod capture;
 mod dsp;
 mod filter;
 mod state;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,8 +21,8 @@ use std::thread;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -36,6 +38,7 @@ use state::{RadioConfig, Shared};
 struct AppState {
     shared: Arc<Shared>,
     tx: broadcast::Sender<Arc<IqBlock>>,
+    auth: Arc<auth::AdminAuth>,
 }
 
 fn main() {
@@ -71,7 +74,26 @@ fn main() {
         .ok()
         .or_else(|| Some(project_root.clone()));
 
-    let config = RadioConfig::new(freq, rate, gain, ppm, fft_size);
+    let password = state::env_string("SDR_ADMIN_PASSWORD", "");
+    if password.is_empty() {
+        eprintln!(
+            "[config] SDR_ADMIN_PASSWORD is not set: only a browser on this computer \
+             (http://localhost) can control the receiver"
+        );
+    } else if password.chars().count() < auth::MIN_PASSWORD_LENGTH {
+        eprintln!(
+            "[config] SDR_ADMIN_PASSWORD must have at least {} characters",
+            auth::MIN_PASSWORD_LENGTH
+        );
+        std::process::exit(1);
+    }
+    let admin_auth = Arc::new(auth::AdminAuth::new(password));
+
+    let mut config = RadioConfig::new(freq, rate, gain, ppm, fft_size);
+    config.wide_filter = matches!(
+        state::env_string("SDR_WIDE_FILTER", "").to_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    );
     let shared = Arc::new(Shared::new(
         config,
         "starting".to_string(),
@@ -108,12 +130,15 @@ fn main() {
             .route("/api/health", get(health))
             .route("/api/status", get(status))
             .route("/api/tune", post(tune))
+            .route("/api/login", post(login))
+            .route("/api/logout", post(logout))
             .route("/ws/waterfall", get(ws_waterfall))
             .route("/ws/audio", get(ws_audio))
             .fallback_service(serve)
             .with_state(AppState {
                 shared: shared_rt.clone(),
                 tx: tx.clone(),
+                auth: admin_auth,
             });
 
         let addr = format!("{}:{}", host, port);
@@ -129,7 +154,7 @@ fn main() {
             shared_rt.source_name(),
             dist.display()
         );
-        let result = axum::serve(listener, app)
+        let result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })
@@ -155,19 +180,70 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
 
 async fn status(
     State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let cid = params.get("cid").map(|c| c.as_str()).filter(|c| !c.is_empty());
-    Json(s.shared.status_json(cid))
+    let mut status = s.shared.status_json(cid);
+    status["admin"] = s.auth.is_admin(peer, &headers).into();
+    status["login_available"] = s.auth.login_available().into();
+    Json(status)
+}
+
+fn error(status: StatusCode, detail: &str) -> Response {
+    (status, Json(json!({"detail": detail}))).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+async fn login(
+    State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    if !s.auth.login_available() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Set SDR_ADMIN_PASSWORD on the server to enable the admin login",
+        );
+    }
+    match s.auth.login(peer.ip(), &req.password) {
+        Ok(token) => {
+            let secure = if auth::is_https(&headers) { "; Secure" } else { "" };
+            let cookie = format!(
+                "{}={token}; Max-Age={}; Path=/; HttpOnly; SameSite=Strict{secure}",
+                auth::COOKIE_NAME,
+                auth::SESSION_SECONDS
+            );
+            ([(header::SET_COOKIE, cookie)], Json(json!({"admin": true}))).into_response()
+        }
+        Err(auth::LoginError::WrongPassword) => error(StatusCode::UNAUTHORIZED, "Wrong password"),
+        Err(auth::LoginError::TooManyAttempts) => error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts, try again in a minute",
+        ),
+    }
+}
+
+async fn logout() -> Response {
+    let cookie = format!("{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict", auth::COOKIE_NAME);
+    ([(header::SET_COOKIE, cookie)], Json(json!({"admin": false}))).into_response()
 }
 
 async fn tune(
     State(s): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     Json(req): Json<state::TuneRequest>,
 ) -> Response {
     let cid = params.get("cid").map(|c| c.as_str()).filter(|c| !c.is_empty());
-    match s.shared.apply_tune(cid, &req) {
+    match s.shared.apply_tune(cid, &req, s.auth.is_admin(peer, &headers)) {
         Ok((cfg, recentered, offset)) => {
             let tuned = cfg.center_freq as f64 + offset;
             Json(json!({
@@ -179,11 +255,8 @@ async fn tune(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": e})),
-        )
-            .into_response(),
+        Err(state::TuneError::AdminOnly(message)) => error(StatusCode::FORBIDDEN, message),
+        Err(state::TuneError::Invalid(message)) => error(StatusCode::BAD_REQUEST, &message),
     }
 }
 
@@ -194,10 +267,13 @@ async fn tune(
 async fn ws_waterfall(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let cid = params.get("cid").cloned();
-    ws.on_upgrade(move |socket| handle_waterfall(socket, state, cid))
+    let admin = state.auth.is_admin(peer, &headers);
+    ws.on_upgrade(move |socket| handle_waterfall(socket, state, cid, admin))
 }
 
 fn handle_view_control(
@@ -205,6 +281,7 @@ fn handle_view_control(
     view: &Arc<Mutex<dsp::WaterfallView>>,
     text: &str,
     cid: Option<&str>,
+    admin: bool,
 ) {
     let msg: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -216,19 +293,12 @@ fn handle_view_control(
     let (cfg, _) = shared.snapshot();
     let tuned = shared.tuned_freq_for(cid);
     let mut v = view.lock().unwrap();
-    let old_zoom = v.zoom;
     if let Some(z) = msg.get("zoom").and_then(|x| x.as_f64()) {
         v.set_zoom(z);
-        // Mirror the Python backend's hardware-rate-ladder recenter: when
-        // zooming past 4x/8x/16x, shift the view window to centre on the
-        // currently tuned signal (unless the client explicitly sends a pan).
-        for thr in [4.0_f64, 8.0, 16.0] {
-            if old_zoom <= thr && v.zoom > thr {
-                let frac = 0.5 + (tuned - cfg.center_freq as f64) / cfg.sample_rate as f64;
-                let half = 0.5 / v.zoom;
-                v.set_pan(frac.clamp(half, 1.0 - half));
-                break;
-            }
+        // Keep the tuned signal visible: recentre on it if zooming pushed it out.
+        let frac = 0.5 + (tuned - cfg.center_freq as f64) / cfg.sample_rate as f64;
+        if (frac - v.pan).abs() > 0.5 / v.zoom {
+            v.set_pan(frac);
         }
     }
     if let Some(ph) = msg.get("pan_hz").and_then(|x| x.as_f64()) {
@@ -236,7 +306,7 @@ fn handle_view_control(
         if half < 0.5 {
             let frac = 0.5 + (ph - cfg.center_freq as f64) / cfg.sample_rate as f64;
             v.set_pan(frac.clamp(half, 1.0 - half));
-        } else {
+        } else if admin {
             shared.retune_center(ph, cfg.sample_rate as f64);
             v.set_pan(0.5);
         }
@@ -325,7 +395,7 @@ fn waterfall_worker(
     }
 }
 
-async fn handle_waterfall(socket: WebSocket, state: AppState, cid: Option<String>) {
+async fn handle_waterfall(socket: WebSocket, state: AppState, cid: Option<String>, admin: bool) {
     let (mut sender, mut receiver) = socket.split();
     let shared = state.shared.clone();
     let client_key = shared.register_client(cid.as_deref());
@@ -355,7 +425,7 @@ async fn handle_waterfall(socket: WebSocket, state: AppState, cid: Option<String
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_view_control(&shared, &view, text.as_str(), cid.as_deref());
+                        handle_view_control(&shared, &view, text.as_str(), cid.as_deref(), admin);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,

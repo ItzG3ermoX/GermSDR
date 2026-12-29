@@ -78,7 +78,7 @@ if sys.platform == "win32":
 import numpy as np
 
 from .config import Settings
-from .state import RadioState
+from .state import RadioState, tuner_bandwidth
 
 LOGGER = logging.getLogger(__name__)
 
@@ -189,7 +189,8 @@ class SimulatedCaptureSource:
             started = time.perf_counter()
             config = self._state.snapshot()
             sample_rate = config.sample_rate
-            n = np.arange(block, dtype=np.float32)
+            # float32 cannot count samples beyond ~7 s; the tones broke up.
+            n = np.arange(block, dtype=np.float64)
             t = (n0 + n) / sample_rate
 
             audio = 0.55 * np.sin(2 * np.pi * 1_000 * t)
@@ -223,6 +224,7 @@ class SimulatedCaptureSource:
 
 class RtlSdrCaptureSource:
     name = "rtl-sdr"
+    has_tuner_filter = True
 
     def __init__(self, ring: IQRingBuffer, state: RadioState, settings: Settings):
         self._ring = ring
@@ -374,19 +376,12 @@ class RtlSdrCaptureSource:
         except Exception as exc:
             LOGGER.warning("RTL AGC failed: %s", exc)
 
-    def _apply_tuner_bandwidth(self, sample_rate: int) -> None:
-        """Narrow the R828D tuner IF filter to prevent ADC overload.
+    def _apply_tuner_bandwidth(self, config) -> None:
+        """Set the tuner's analog filter.
 
-        At 2.4 MHz sample rate, librtlsdr sets the R828D internal IF filter to
-        ~2.5-3.0 MHz by default (it tracks the digital sample rate). This wide
-        RF bandwidth lets 2× the noise power into the 8-bit ADC, reducing its
-        effective dynamic range via clipping/intermodulation within the
-        300 kHz IF passband used for WBFM.
-
-        We cap it to 1.5 MHz so the waterfall still shows ~2/3 of the capture
-        band with real signal (edges get quieter, not dead), while cutting the
-        RF noise floor by ~40%. At lower sample rates the filter matches or
-        slightly exceeds Nyquist so there is no penalty.
+        Normally 1.5 MHz: it keeps strong stations further away out of the 8-bit
+        ADC, which sounded grainy, but weakens signals more than ~750 kHz from
+        the centre. ``wide_filter`` passes the whole captured band instead.
         """
         if not self._sdr or not self._lib:
             return
@@ -396,15 +391,12 @@ class RtlSdrCaptureSource:
                 LOGGER.debug("rtlsdr_set_tuner_bandwidth not available")
                 return
 
-            # At sample rates above 1.5 MHz, cap the tuner IF to 1.5 MHz so the
-            # 8-bit ADC doesn't get swamped by excess RF noise. At lower rates,
-            # match the sample rate (or floor 600 kHz for the 250k ladder step).
-            bw = max(600_000, min(sample_rate, 1_500_000))
+            bw = tuner_bandwidth(config.sample_rate, config.wide_filter)
             r = func(self._sdr.dev_p, bw)
             if r != 0:
                 LOGGER.warning("rtlsdr_set_tuner_bandwidth(%d) returned %d", bw, r)
             else:
-                LOGGER.info("R828D IF bandwidth set to %d Hz (sample_rate=%d)", bw, sample_rate)
+                LOGGER.info("R828D IF bandwidth set to %d Hz (sample_rate=%d)", bw, config.sample_rate)
         except Exception as exc:
             LOGGER.warning("Tuner bandwidth setting failed: %s", exc)
 
@@ -492,7 +484,7 @@ class RtlSdrCaptureSource:
         # Without this explicit override, 2.4 MHz gets a ~2.5 MHz IF filter
         # that swamps the 8-bit ADC with RF noise, making the channelized
         # audio sound grainy.
-        self._apply_tuner_bandwidth(config.sample_rate)
+        self._apply_tuner_bandwidth(config)
 
         self._apply_gain(config)
         self._apply_rtl_agc(config)
@@ -609,6 +601,7 @@ class RtlSdrCaptureSource:
                 or config.rtl_agc != last_config.rtl_agc
                 or config.bias_tee != last_config.bias_tee
                 or config.direct_sampling != last_config.direct_sampling
+                or config.wide_filter != last_config.wide_filter
             )
 
         try:

@@ -23,6 +23,8 @@ import {
 
 interface ApiStatus {
   instance_id?: string;
+  admin?: boolean;
+  login_available?: boolean;
   source: string;
   running: boolean;
   ring_depth: number;
@@ -43,6 +45,7 @@ interface ApiStatus {
     rtl_agc: boolean;
     bias_tee: boolean;
     direct_sampling: number;
+    wide_filter?: boolean;
   };
   tuned_freq: number;
   tune_offset: number;
@@ -252,25 +255,38 @@ interface TuneChanges {
   rtl_agc?: boolean;
   bias_tee?: boolean;
   direct_sampling?: number;
+  wide_filter?: boolean;
 }
+
+// The server understood the request and refused it; asking again is pointless.
+class RefusedError extends Error {}
 
 function bandwidthHz(): number {
   return Math.round(Number(ui.bwSlider.value) * 1000);
 }
 
-// Everything the controls show; only for restoring a restarted server.
-function allControls(): TuneChanges {
-  return {
-    freq: Math.round(tunedFreq),
+// What a restarted server has to be told again. Only the admin may set the
+// shared receiver; a listener gets the station back if it is in the band.
+function settingsToRestore(status: ApiStatus): TuneChanges {
+  const { center_freq: center, sample_rate: rate } = status.config;
+  const listening: TuneChanges = {
     mode: selectedMode(ui.modeSegments),
-    gain: gainValue(ui.gainSlider),
-    fft_size: Number(ui.fftSelect.value),
     demod_bw: bandwidthHz(),
     squelch: Number(ui.squelchSlider.value),
+  };
+  if (status.admin || Math.abs(tunedFreq - center) <= 0.45 * rate) {
+    listening.freq = Math.round(tunedFreq);
+  }
+  if (!status.admin) return listening;
+  return {
+    ...listening,
+    gain: gainValue(ui.gainSlider),
+    fft_size: Number(ui.fftSelect.value),
     ppm: Number(ui.ppmSlider.value),
     rtl_agc: ui.rtlAgcCheck.checked,
     bias_tee: ui.biasTeeCheck.checked,
     direct_sampling: Number(ui.directSamplingSelect.value),
+    wide_filter: ui.wideFilterCheck.checked,
   };
 }
 
@@ -318,7 +334,7 @@ async function sendTune(changes: TuneChanges): Promise<void> {
     // Go back so the UI never shows a value the server rejected.
     tunedFreq = oldTunedFreq;
     showFrequency();
-    throw new Error(serverErrorText(await response.text(), response.status));
+    throw new RefusedError(serverErrorText(await response.text(), response.status));
   }
 
   // The backend decides whether this was an in-band retune (just move the
@@ -368,12 +384,15 @@ async function sendTune(changes: TuneChanges): Promise<void> {
 function safeTune(changes: TuneChanges): void {
   void tune(changes).catch((error: unknown) => {
     showNotice(error instanceof Error ? error.message : 'tune failed');
+    // Put refused controls back to what the server really uses.
+    void refreshStatus();
   });
 }
 
 // Bandwidth presets per mode (kHz)
 const BW_PRESETS: Record<string, { min: number; max: number; step: number; default: number }> = {
   wbfm: { min: 5, max: 15, step: 1, default: 15 },
+  nfm:  { min: 6, max: 25, step: 0.5, default: 12.5 },
   am:   { min: 1, max: 20, step: 0.5, default: 5 },
   usb:  { min: 0.2, max: 8, step: 0.1, default: 3 },
   lsb:  { min: 0.2, max: 8, step: 0.1, default: 3 },
@@ -396,7 +415,7 @@ function updateBwSliderPresets(mode: string): void {
 function updateBwReadout(): void {
   const bwKhz = Number(ui.bwSlider.value);
   const bwHz = Math.round(bwKhz * 1000);
-  ui.bwOutput.textContent = `${bwKhz.toFixed(bwKhz < 1 ? 2 : bwKhz < 10 ? 1 : 0)} kHz`;
+  ui.bwOutput.textContent = `${bwKhz.toFixed(bwKhz < 1 ? 2 : bwKhz < 10 || bwKhz % 1 ? 1 : 0)} kHz`;
   ui.bwReadout.textContent = bwHz >= 1000 ? `${(bwHz / 1000).toFixed(bwHz % 1000 ? 1 : 0)} kHz` : `${bwHz} Hz`;
 }
 
@@ -449,10 +468,11 @@ async function refreshStatus(): Promise<void> {
     // the user's settings: send them back instead of adopting the defaults.
     restoring = true;
     try {
-      await tune(allControls());
+      await tune(settingsToRestore(status));
       serverInstance = status.instance_id;
-    } catch {
-      // Not ready yet: try again on the next poll.
+    } catch (error) {
+      // Not ready yet: try again on the next poll. Refused: accept its state.
+      if (error instanceof RefusedError) serverInstance = status.instance_id;
     } finally {
       restoring = false;
     }
@@ -518,7 +538,71 @@ async function refreshStatus(): Promise<void> {
   ui.rtlAgcCheck.checked = !!status.config.rtl_agc;
   ui.biasTeeCheck.checked = !!status.config.bias_tee;
   ui.directSamplingSelect.value = String(status.config.direct_sampling || 0);
+  ui.wideFilterCheck.checked = !!status.config.wide_filter;
+  showAdminState(!!status.admin, !!status.login_available);
 }
+
+// Shared receiver settings. The server enforces this; disabling them only shows
+// a listener what is out of reach.
+let isAdmin = false;
+function showAdminState(admin: boolean, loginAvailable: boolean): void {
+  isAdmin = admin;
+  const adminControls = [
+    ui.gainSlider, ui.ppmSlider, ui.fftSelect, ui.rtlAgcCheck, ui.biasTeeCheck,
+    ui.directSamplingSelect, ui.wideFilterCheck,
+  ];
+  for (const control of adminControls) control.disabled = !admin;
+  ui.adminButton.hidden = !loginAvailable;
+  ui.adminButton.textContent = admin ? 'Log out' : 'Log in';
+  ui.adminHint.hidden = admin;
+  ui.adminHint.textContent = loginAvailable
+    ? 'Gain, PPM, FFT size and hardware options are set by the admin.'
+    : 'Receiver settings are locked. Set SDR_ADMIN_PASSWORD on the server, or open it there as http://localhost.';
+}
+
+async function postJson(path: string, body: unknown): Promise<void> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(serverErrorText(await response.text(), response.status));
+}
+
+function showLoginError(message: string): void {
+  ui.loginError.textContent = message;
+  ui.loginError.hidden = message === '';
+}
+
+ui.adminButton.addEventListener('click', () => {
+  if (isAdmin) {
+    void postJson('/api/logout', {})
+      .then(refreshStatus)
+      .catch((error: unknown) => showNotice(error instanceof Error ? error.message : 'logout failed'));
+    return;
+  }
+  showLoginError('');
+  ui.loginPassword.value = '';
+  ui.loginInsecure.hidden = window.isSecureContext;
+  ui.loginDialog.showModal();
+  ui.loginPassword.focus();
+});
+ui.loginCancel.addEventListener('click', () => ui.loginDialog.close());
+ui.loginForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  ui.loginSubmit.disabled = true;
+  showLoginError('');
+  postJson('/api/login', { password: ui.loginPassword.value })
+    .then(() => {
+      ui.loginDialog.close();
+      return refreshStatus();
+    })
+    .catch((error: unknown) => showLoginError(error instanceof Error ? error.message : 'login failed'))
+    .finally(() => {
+      ui.loginPassword.value = '';
+      ui.loginSubmit.disabled = false;
+    });
+});
 
 function isDraggingSlider(slider: HTMLInputElement): boolean {
   return slider.matches(':active');
@@ -614,6 +698,7 @@ function modeBand(mode: string): { lo: number; hi: number } {
   const bwHz = Math.round((Number(ui.bwSlider.value) || 0) * 1000);
   switch (mode) {
     case 'wbfm': return { lo: -bwHz, hi: bwHz };
+    case 'nfm': return { lo: -bwHz / 2, hi: bwHz / 2 }; // channel width
     case 'am': return { lo: -bwHz, hi: bwHz };
     case 'usb': return { lo: 0, hi: bwHz || 3_000 };
     case 'lsb': return { lo: -(bwHz || 3_000), hi: 0 };
@@ -1179,7 +1264,8 @@ ui.ppmSlider.addEventListener('input', () => {
 });
 ui.ppmSlider.addEventListener('change', () => safeTune({ ppm: Number(ui.ppmSlider.value) }));
 
-// RTL AGC / Bias-T / Direct sampling
+// Hardware options
+ui.wideFilterCheck.addEventListener('change', () => safeTune({ wide_filter: ui.wideFilterCheck.checked }));
 ui.rtlAgcCheck.addEventListener('change', () => safeTune({ rtl_agc: ui.rtlAgcCheck.checked }));
 ui.biasTeeCheck.addEventListener('change', () => safeTune({ bias_tee: ui.biasTeeCheck.checked }));
 ui.directSamplingSelect.addEventListener('change', () =>
@@ -1272,7 +1358,7 @@ ui.audioButton.addEventListener('click', async () => {
 window.addEventListener('keydown', (event) => {
   // Leave browser shortcuts (Ctrl +) and focused controls alone: arrows belong
   // to a focused slider or list, Space to a focused checkbox or button.
-  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.ctrlKey || event.metaKey || event.altKey || ui.loginDialog.open) return;
   const focused = document.activeElement;
   if (focused instanceof HTMLInputElement || focused instanceof HTMLSelectElement) return;
   if (event.key === ' ' && focused?.matches('button, summary')) return;

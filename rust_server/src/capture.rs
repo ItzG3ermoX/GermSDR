@@ -357,7 +357,7 @@ impl RtlDevice {
         }
         let _ = (api.set_center_freq)(dev, cfg.center_freq as u32);
         if let Some(f) = api.set_tuner_bandwidth {
-            let bw = 600_000u32.max(cfg.sample_rate.min(1_500_000));
+            let bw = crate::state::tuner_bandwidth(cfg.sample_rate, cfg.wide_filter);
             let _ = f(dev, bw);
         }
         let gl = cfg.gain.to_lowercase();
@@ -389,7 +389,7 @@ impl Drop for RtlDevice {
     }
 }
 
-fn hw_key(c: &crate::state::RadioConfig) -> (u32, i64, String, f64, bool, bool, i32) {
+fn hw_key(c: &crate::state::RadioConfig) -> (u32, i64, String, f64, bool, bool, i32, bool) {
     (
         c.sample_rate,
         c.center_freq,
@@ -398,6 +398,7 @@ fn hw_key(c: &crate::state::RadioConfig) -> (u32, i64, String, f64, bool, bool, 
         c.rtl_agc,
         c.bias_tee,
         c.direct_sampling,
+        c.wide_filter,
     )
 }
 

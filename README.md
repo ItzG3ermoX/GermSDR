@@ -85,7 +85,25 @@ SDR_GAIN=30
 SDR_PPM=0
 SDR_FFT=32768
 SDR_BLOCK=65536
+SDR_WIDE_FILTER=0
+SDR_ADMIN_PASSWORD=
 ```
+
+`SDR_WIDE_FILTER=1` passes the whole captured band through the tuner. By default
+a 1.5 MHz filter protects the ADC from strong stations, which weakens signals
+more than about 750 kHz from the centre.
+
+## Admin and listeners
+
+Everyone can listen: tune inside the received band, choose mode, bandwidth and
+squelch, and zoom their own waterfall. Only the admin can move the band or change
+gain, PPM, FFT size, Bias-T and the other hardware options.
+
+- Set `SDR_ADMIN_PASSWORD` (at least 8 characters) and use **Log in** in the page.
+- Without a password nobody can log in, and only a browser on the server itself
+  (`http://localhost:8080`) has control.
+- Use HTTPS when the server is reachable from outside: over plain HTTP the
+  password can be read on the network, and browsers do not play the audio.
 
 ## Pure-Rust server (optional)
 
@@ -125,7 +143,12 @@ On Linux hosts with USB pass-through:
 docker compose up --build
 ```
 
-The compose file maps `/dev/bus/usb` and starts the backend on port `8080`.
+The compose file maps `/dev/bus/usb` and starts the backend on port `8080`. Put
+the admin password into a file named `.env` next to `docker-compose.yml`:
+
+```text
+SDR_ADMIN_PASSWORD=choose-a-long-password
+```
 
 ## Protocol
 

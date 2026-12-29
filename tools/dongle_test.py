@@ -52,7 +52,7 @@ async def main() -> None:
     pipe = app.state.pipeline
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as http:
 
             async def tune(**body) -> dict:
                 r = await http.post("/api/tune?cid=test", json=body)
@@ -80,6 +80,7 @@ async def main() -> None:
                 report(name, pipe.source.healthy and samples > 70_000, f"{samples / 2:.0f} samples/s")
 
             await asyncio.sleep(1.5)
+            station = FM_CENTRE
             frames = await collect(rows, 2.0)
             report("waterfall running", len(frames) > 30, f"{len(frames) / 2:.0f} rows/s")
             if frames:
@@ -131,7 +132,7 @@ async def main() -> None:
             report("fast double retune", not wrong, "; ".join(wrong) or "6 of 6 correct")
             await streaming("streaming after fast retunes")
 
-            for mode in ("am", "usb", "lsb", "cw"):
+            for mode in ("nfm", "am", "usb", "lsb", "cw"):
                 await tune(mode=mode)
                 await streaming(f"mode {mode.upper()}")
 
@@ -142,6 +143,25 @@ async def main() -> None:
                 rate = parse_waterfall_header(frames[-1]).sample_rate if frames else 0
                 report(f"zoom {zoom}x", len(frames) > 20 and abs(rate * zoom - 2_400_000) < 24_000,
                        f"{len(frames) / 1.5:.0f} rows/s, {rate / 1000:.1f} kHz wide")
+
+            # The same station in the centre and 1 MHz off it, with both tuner filters.
+            async def station_level(offset: int, wide: bool) -> float:
+                pipe.state.update(center_freq=station - offset, wide_filter=wide)
+                await asyncio.sleep(1.5)
+                frames = await collect(rows, 2.0)
+                spec = np.mean([10 ** (decode_bins(f[HEADER_SIZE:]) / 10) for f in frames], axis=0)
+                hz = parse_waterfall_header(frames[-1]).sample_rate / spec.size
+                freqs = (np.arange(spec.size) - spec.size / 2) * hz
+                return float(10 * np.log10(spec[np.abs(freqs - offset) < 75_000].mean()))
+
+            loss = {}
+            for wide in (False, True):
+                centre = await station_level(0, wide)
+                loss[wide] = centre - await station_level(1_000_000, wide)
+            pipe.state.update(wide_filter=False)
+            report("full-band filter helps at the edge", loss[True] <= loss[False] + 1,
+                   f"1 MHz off centre: {loss[False]:.1f} dB weaker normally, {loss[True]:.1f} dB with it")
+
             await tune(freq=7_100_000, mode="lsb")
             await streaming("HF 7.1 MHz")
 

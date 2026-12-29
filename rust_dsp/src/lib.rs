@@ -26,7 +26,7 @@ use rustfft::{Fft, FftPlanner};
 
 /// Bump together with ABI_VERSION in backend/native.py when the meaning of the
 /// parameters/taps passed over the C ABI changes.
-pub const DSP_ABI_VERSION: u32 = 3;
+pub const DSP_ABI_VERSION: u32 = 4;
 
 #[no_mangle]
 pub extern "C" fn germsdr_dsp_abi_version() -> u32 {
@@ -798,14 +798,27 @@ enum Mode {
     Usb,
     Lsb,
     Cw,
+    Nfm,
 }
 
 /// AM carrier-removal pole, same as AM_DC_POLE in backend/dsp.py.
 const AM_DC_POLE: f32 = 0.998;
+/// Narrow FM constants, same as NFM_* in backend/dsp.py.
+const NFM_DEEMPH_S: f64 = 300e-6;
+const NFM_GAIN: f32 = 1.2;
 const WBFM_NOMINAL_IF_RATE: f32 = 300_000.0;
 /// CW BFO pitch: the carrier is shifted to +700 Hz in the USB passband so a
 /// zero-beaten station is heard as an audible tone instead of DC.
 const CW_PITCH_HZ: f64 = 700.0;
+
+/// Leaves samples below 0.85 alone and bends larger ones toward 1.0.
+fn soft_limit(v: f32) -> f32 {
+    let a = v.abs();
+    if a <= 0.85 {
+        return v;
+    }
+    v.signum() * (0.85 + 0.15 * ((a - 0.85) / 0.15).tanh())
+}
 
 pub struct DemodChain {
     mode: Mode,
@@ -843,6 +856,7 @@ impl DemodChain {
             2 => Mode::Usb,
             3 => Mode::Lsb,
             4 => Mode::Cw,
+            5 => Mode::Nfm,
             _ => return None,
         };
         if sample_rate == 0 || audio_rate == 0 {
@@ -1016,14 +1030,7 @@ impl DemodChain {
         let gain = (20.0f64).min(0.25 / (self.fm_level as f64).max(1e-4)) as f32;
         let mut out = Vec::with_capacity(n);
         for &x in audio {
-            let mut v = x * gain;
-            let a = v.abs();
-            if a > 0.85 {
-                let excess = a - 0.85;
-                let limited = 0.85 + 0.15 * (excess / 0.15).tanh();
-                v = v.signum() * limited;
-            }
-            out.push(v);
+            out.push(soft_limit(x * gain));
         }
         out
     }
@@ -1089,31 +1096,63 @@ impl DemodChain {
         }
         let if_rate = self.effective_if_rate();
         let scale = if_rate as f32 / WBFM_NOMINAL_IF_RATE;
-        let mut audio_raw = Vec::with_capacity(iq_if.len());
-        let mut prev = self.fm_last;
-        for &s in &iq_if {
-            let prod = s * prev.conj();
-            audio_raw.push(prod.im.atan2(prod.re) * scale);
-            prev = s;
-        }
-        self.fm_last = prev;
+        let mut audio_raw = self.discriminate(&iq_if, scale);
 
         self.dc_block(&mut audio_raw, 0.9995);
 
         let mut audio_filt = self.apply_audio_fir(&audio_raw);
 
         // 50 us de-emphasis at the IF rate.
-        let dt = 1.0 / if_rate as f64;
-        let a = (dt / (50e-6 + dt)) as f32;
-        let one_minus_a = 1.0 - a;
-        for x in audio_filt.iter_mut() {
-            let y = a * *x + one_minus_a * self.deemph_prev;
-            self.deemph_prev = y;
-            *x = y;
-        }
+        self.deemphasize(&mut audio_filt, if_rate, 50e-6);
 
         let audio_out = self.resample(&audio_filt);
         self.apply_fm_gain(&audio_out)
+    }
+
+    /// FM discriminator: phase step per sample times `scale`.
+    fn discriminate(&mut self, iq: &[Complex32], scale: f32) -> Vec<f32> {
+        let mut prev = self.fm_last;
+        let out = iq
+            .iter()
+            .map(|&s| {
+                let prod = s * prev.conj();
+                prev = s;
+                prod.im.atan2(prod.re) * scale
+            })
+            .collect();
+        self.fm_last = prev;
+        out
+    }
+
+    fn deemphasize(&mut self, audio: &mut [f32], rate: u32, tau_s: f64) {
+        let dt = 1.0 / rate as f64;
+        let a = (dt / (tau_s + dt)) as f32;
+        for x in audio {
+            self.deemph_prev = a * *x + (1.0 - a) * self.deemph_prev;
+            *x = self.deemph_prev;
+        }
+    }
+
+    /// Narrow FM for two-way radio; mirrors demodulate_nfm in backend/dsp.py.
+    fn process_nfm(&mut self, shifted: &[Complex32]) -> Vec<f32> {
+        let mut iq_if = self.decimator.process_vec(shifted);
+        if let Some(pre) = &mut self.pre_fir {
+            let mut out = Vec::new();
+            pre.process_vec(&iq_if, &mut out);
+            iq_if = out;
+        }
+        self.last_if_power_db = signal_power_db(&iq_if);
+        // Full deviation (a fifth of the channel width) becomes 1.0.
+        let deviation = self.bandwidth_hz as f64 / 5.0;
+        let scale = (self.effective_if_rate() as f64 / (2.0 * PI * deviation)) as f32;
+        let raw = self.discriminate(&iq_if, scale);
+        let audio = self.resample(&raw);
+        let mut audio = self.apply_audio_fir(&audio);
+        self.deemphasize(&mut audio, self.audio_rate, NFM_DEEMPH_S);
+        for v in audio.iter_mut() {
+            *v = soft_limit(*v * NFM_GAIN);
+        }
+        audio
     }
 
     fn process_am(&mut self, shifted: &[Complex32]) -> Vec<f32> {
@@ -1219,6 +1258,7 @@ impl DemodChain {
         let shifted = self.frequency_shift(iq, shift_hz);
         let mut pcm = match self.mode {
             Mode::Wbfm => self.process_wbfm(&shifted),
+            Mode::Nfm => self.process_nfm(&shifted),
             Mode::Am => self.process_am(&shifted),
             Mode::Usb | Mode::Lsb | Mode::Cw => self.process_ssb(&shifted),
         };
@@ -1243,7 +1283,7 @@ impl DemodChain {
 
 /// Safe Rust API for the streaming demodulation chain.
 impl DemodChain {
-    /// Create a chain. `mode_id`: 0=wbfm, 1=am, 2=usb, 3=lsb, 4=cw.
+    /// Create a chain. `mode_id`: 0=wbfm, 1=am, 2=usb, 3=lsb, 4=cw, 5=nfm.
     pub fn create(
         mode_id: u32,
         sample_rate: u32,

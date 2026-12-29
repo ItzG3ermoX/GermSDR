@@ -33,7 +33,7 @@ _f32_p = ctypes.POINTER(ctypes.c_float)
 # Must match DSP_ABI_VERSION in rust_dsp/src/lib.rs. Bumped whenever the meaning
 # of the taps/parameters passed to the library changes, so a stale build is
 # rejected (NumPy fallback) instead of silently producing wrong audio.
-ABI_VERSION = 3
+ABI_VERSION = 4
 
 
 def _library_names() -> tuple[str, ...]:
@@ -260,7 +260,7 @@ class NativeDemodChain:
     """Full streaming demodulation chain (mixer, channelizer, WBFM/AM/SSB/CW,
     de-emphasis, resampling, AGC/FM leveller, mute ramp, squelch)."""
 
-    MODE_IDS = {"wbfm": 0, "am": 1, "usb": 2, "lsb": 3, "cw": 4}
+    MODE_IDS = {"wbfm": 0, "am": 1, "usb": 2, "lsb": 3, "cw": 4, "nfm": 5}
 
     def __init__(
         self,

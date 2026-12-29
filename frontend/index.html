@@ -32,6 +32,7 @@
             <span id="sigMeter" class="sig-meter"><span class="sig-bar" id="sigBar"></span></span>
             <span id="sigReadout">-90 dBFS</span>
           </div>
+          <button id="adminButton" class="admin-btn" type="button">Log in</button>
           <button id="audioButton" class="primary audio-btn" type="button">
             <span data-lucide="volume-2"></span>
             Start Audio
@@ -82,16 +83,18 @@
               <button type="button" data-tune-freq="9500000" data-tune-mode="am" title="31m shortwave broadcast (9.500 MHz AM)">31m</button>
               <button type="button" data-tune-freq="14200000" data-tune-mode="usb" title="20m amateur band (14.200 MHz USB)">20m</button>
               <button type="button" data-tune-freq="21200000" data-tune-mode="usb" title="15m amateur band (21.200 MHz USB)">15m</button>
-              <button type="button" data-tune-freq="27185000" data-tune-mode="am" title="CB channel 19 (27.185 MHz AM)">CB</button>
+              <button type="button" data-tune-freq="27185000" data-tune-mode="nfm" title="CB channel 19 (27.185 MHz FM)">CB</button>
               <button type="button" data-tune-freq="99700000" data-tune-mode="wbfm" title="FM broadcast (99.700 MHz)">FM</button>
               <button type="button" data-tune-freq="124000000" data-tune-mode="am" title="Airband (124.000 MHz AM)">Air</button>
-              <button type="button" data-tune-freq="145500000" data-tune-mode="wbfm" title="2m amateur band (145.500 MHz)">2m</button>
+              <button type="button" data-tune-freq="145500000" data-tune-mode="nfm" title="2m amateur calling channel (145.500 MHz FM)">2m</button>
+              <button type="button" data-tune-freq="446006250" data-tune-mode="nfm" title="PMR446 channel 1 (446.00625 MHz FM)">PMR</button>
             </div>
 
             <div class="field">
               <span class="field-label">Mode</span>
               <div class="segments" id="modeSegments">
                 <button type="button" data-mode="wbfm" class="active">WBFM</button>
+                <button type="button" data-mode="nfm" title="Narrow FM: PMR, CB, 2 m, 70 cm">NFM</button>
                 <button type="button" data-mode="am">AM</button>
                 <button type="button" data-mode="usb">USB</button>
                 <button type="button" data-mode="lsb">LSB</button>
@@ -110,6 +113,7 @@
 
           <section class="panel">
             <div class="panel-title">Receiver</div>
+            <p id="adminHint" class="hint" hidden></p>
 
             <div class="field">
               <div class="field-head">
@@ -145,6 +149,10 @@
                 <label class="check-row">
                   <input id="rtlAgcCheck" type="checkbox" />
                   <span>RTL AGC (digital)</span>
+                </label>
+                <label class="check-row" title="Pass the whole captured band at full strength. Off: 1.5 MHz filter, better next to strong stations.">
+                  <input id="wideFilterCheck" type="checkbox" />
+                  <span>Full-band tuner filter</span>
                 </label>
                 <label class="check-row">
                   <input id="biasTeeCheck" type="checkbox" />
@@ -244,6 +252,23 @@
         </aside>
       </main>
     </div>
+    <dialog id="loginDialog" class="login-dialog" aria-labelledby="loginTitle">
+      <form id="loginForm">
+        <h2 id="loginTitle">Admin login</h2>
+        <p>The admin controls gain, PPM, Bias-T and which band is received.</p>
+        <p id="loginInsecure" class="login-warning" hidden>
+          This page is not encrypted (http). Others on the network could read the password.
+        </p>
+        <input type="text" name="username" value="admin" autocomplete="username" hidden />
+        <label class="field-label" for="loginPassword">Password</label>
+        <input id="loginPassword" type="password" autocomplete="current-password" maxlength="1000" required />
+        <p id="loginError" class="login-warning" role="alert" hidden></p>
+        <div class="login-actions">
+          <button id="loginCancel" type="button">Cancel</button>
+          <button id="loginSubmit" class="primary" type="submit">Log in</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

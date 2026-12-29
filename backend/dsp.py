@@ -905,6 +905,18 @@ def demodulate_wbfm(
     return _fm_gain(audio_out, state=state)
 
 
+def _soft_limit(out: np.ndarray, threshold: float = 0.85) -> np.ndarray:
+    """Leave samples below the threshold alone, bend larger ones toward 1.0.
+    A plain tanh compresses normal audio too, which sounded crushed."""
+    above = np.abs(out)
+    mask = above > threshold
+    if np.any(mask):
+        headroom = 1.0 - threshold
+        limited = threshold + headroom * np.tanh((above - threshold) / headroom)
+        out = np.where(mask, np.sign(out) * limited, out)
+    return out.astype(np.float32)
+
+
 def _fm_gain(audio: np.ndarray, target: float = 0.25, state: DemodState = _default_state) -> np.ndarray:
     if audio.size == 0:
         return audio.astype(np.float32)
@@ -914,22 +926,45 @@ def _fm_gain(audio: np.ndarray, target: float = 0.25, state: DemodState = _defau
     state._fm_level = 0.90 * state._fm_level + 0.10 * rms
     gain = min(20.0, target / max(state._fm_level, 1e-4))
     out = audio * gain
-    # Gentle peak limiter instead of full-wave tanh. tanh(0.25) = 0.245 (nearly
-    # linear), but tanh(1.0) = 0.76 — which is ~2.4 dB of compression that
-    # sounds "crushed" on strong signals. We only limit samples that exceed a
-    # moderate threshold (0.85), keeping clean signals untouched while catching
-    # common transient peaks at ~3x the target RMS (0.25).
-    threshold = 0.85
-    above = np.abs(out)
-    mask = above > threshold
-    if np.any(mask):
-        excess = above - threshold
-        # Soft-clip the excess against the remaining headroom (1.0 - threshold)
-        limited = threshold + (1.0 - threshold) * np.tanh(
-            excess / max(1e-6, 1.0 - threshold)
-        )
-        out = np.where(mask, np.sign(out) * limited, out)
-    return out.astype(np.float32)
+    return _soft_limit(out)
+
+
+# Narrow FM (two-way radio). Deviation is about a fifth of the channel width:
+# 2.5 kHz in a 12.5 kHz channel, 5 kHz in 25 kHz. Mirrored in rust_dsp.
+NFM_IF_RATE = 48_000
+NFM_DEEMPH_US = 300.0
+NFM_GAIN = 1.2
+
+
+@lru_cache(maxsize=4)
+def _voice_taps(audio_rate: int) -> np.ndarray:
+    """300-3400 Hz bandpass: removes sub-audible CTCSS tones and hiss."""
+    return _lowpass(audio_rate, 3_400, taps=511) - _lowpass(audio_rate, 300, taps=511)
+
+
+def demodulate_nfm(
+    iq: np.ndarray,
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    audio_rate: int = DEFAULT_AUDIO_RATE,
+    bandwidth_hz: int = 12_500,
+    state: DemodState = _default_state,
+) -> np.ndarray:
+    iq_if, if_rate = _channelize(
+        np.asarray(iq, dtype=np.complex64), sample_rate, NFM_IF_RATE, state=state
+    )
+    iq_if = _filter_complex_stateful(
+        _lowpass(if_rate, bandwidth_hz / 2.0, taps=511), iq_if, state=state
+    )
+    state._last_if_power_db = _signal_power_db(iq_if)
+    # Full deviation becomes 1.0, whatever the channel width.
+    deviation = bandwidth_hz / 5.0
+    audio = _fm_demod(iq_if, state=state) * np.float32(if_rate / (2.0 * np.pi * deviation))
+    audio = _decimate(audio, if_rate, audio_rate)
+    audio = _lfilter_stateful(_voice_taps(audio_rate), audio, state=state)
+    audio = _deemphasis(audio, audio_rate, tau_us=NFM_DEEMPH_US, state=state)
+    # Fixed gain: a leveller would pump the noise up between transmissions.
+    return _soft_limit(audio * np.float32(NFM_GAIN))
 
 
 # AM intermediate-frequency rate. An AM channel is ~10 kHz wide, so an IF at the
@@ -1227,6 +1262,14 @@ def _build_native_chain(mode: str, sample_rate: int, audio_rate: int, bw: int):
             chain.set_resampler(1, 1, None)
         else:
             chain.set_resampler(up, down, _resample_taps(up, down))
+    elif mode == "nfm":
+        if_rate, stages = _channelizer_spec(sample_rate, NFM_IF_RATE)
+        for step, taps in stages:
+            chain.add_channel_stage(step, taps)
+        chain.set_pre_filter(_lowpass(if_rate, bw / 2.0, taps=511))
+        chain.set_audio_filter(_voice_taps(audio_rate))
+        up, down = _resample_factors(if_rate, audio_rate)
+        chain.set_resampler(up, down, None if up == down else _resample_taps(up, down))
     elif mode == "am":
         if_rate, stages = _channelizer_spec(sample_rate, AM_IF_RATE)
         for step, taps in stages:
@@ -1300,6 +1343,11 @@ def _demodulate_native(
     return pcm
 
 
+_DEFAULT_BW = {
+    "wbfm": 15_000, "nfm": 12_500, "am": 5_000, "usb": 3_000, "lsb": 3_000, "cw": 500,
+}
+
+
 def demodulate(
     iq: np.ndarray,
     mode: str,
@@ -1312,13 +1360,12 @@ def demodulate(
     state: DemodState = _default_state,
 ) -> np.ndarray:
     mode = mode.lower()
-    if mode not in {"wbfm", "am", "usb", "lsb", "cw"}:
+    if mode not in _DEFAULT_BW:
         raise ValueError(f"unsupported demodulation mode: {mode}")
 
     if _USE_NATIVE:
         if bandwidth_hz is None:
-            bw_map = {"wbfm": 15_000, "am": 5_000, "usb": 3_000, "lsb": 3_000, "cw": 500}
-            bw = bw_map.get(mode, 5_000)
+            bw = _DEFAULT_BW[mode]
         else:
             bw = int(bandwidth_hz)
         return _demodulate_native(
@@ -1377,13 +1424,16 @@ def demodulate(
 
     # Resolve bandwidth: use mode defaults if not specified.
     if bandwidth_hz is None:
-        bw_map = {"wbfm": 15_000, "am": 5_000, "usb": 3_000, "lsb": 3_000, "cw": 500}
-        bw = bw_map.get(mode, 5_000)
+        bw = _DEFAULT_BW[mode]
     else:
         bw = int(bandwidth_hz)
 
     if mode == "wbfm":
         pcm = demodulate_wbfm(
+            iq_shifted, sample_rate=sample_rate, audio_rate=audio_rate, bandwidth_hz=bw, state=state
+        )
+    elif mode == "nfm":
+        pcm = demodulate_nfm(
             iq_shifted, sample_rate=sample_rate, audio_rate=audio_rate, bandwidth_hz=bw, state=state
         )
     elif mode == "am":

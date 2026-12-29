@@ -12,5 +12,7 @@ services:
       SDR_FREQ: "100800000"
       SDR_RATE: "2400000"
       SDR_GAIN: auto
+      # Put SDR_ADMIN_PASSWORD=... into a file named .env next to this one.
+      SDR_ADMIN_PASSWORD: "${SDR_ADMIN_PASSWORD:-}"
     restart: unless-stopped
 

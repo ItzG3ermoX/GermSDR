@@ -273,6 +273,71 @@ button.primary svg,
   min-width: 132px;
 }
 
+.admin-btn {
+  white-space: nowrap;
+  padding: 9px 13px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #0c1b27;
+  color: var(--text);
+  font-size: 0.8rem;
+}
+.admin-btn:hover {
+  background: #10212e;
+}
+.login-dialog {
+  width: min(360px, calc(100vw - 32px));
+  margin: auto;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #0c1722;
+  color: var(--text);
+}
+.login-dialog::backdrop {
+  background: rgba(2, 8, 13, 0.7);
+}
+.login-dialog h2 {
+  margin: 0 0 6px;
+  font-size: 1.05rem;
+}
+.login-dialog p {
+  margin: 0 0 14px;
+  color: var(--text-dim);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+.login-dialog input {
+  width: 100%;
+  margin-top: 6px;
+}
+.login-dialog .login-warning {
+  margin: 12px 0;
+  color: #ffb3a3;
+}
+.login-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.login-actions button {
+  padding: 9px 15px;
+}
+#loginCancel {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #10212e;
+  color: var(--text);
+}
+#adminHint {
+  margin: 0 0 12px;
+}
+.controls :is(input, select):disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* ----------------------------- workspace ----------------------------- */
 
 .workspace {
@@ -514,7 +579,7 @@ output {
   margin-bottom: 0;
 }
 
-input:is([type='number'], [type='text']),
+input:is([type='number'], [type='text'], [type='password']),
 select {
   width: 100%;
   min-width: 0;
@@ -527,7 +592,7 @@ select {
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-input:is([type='number'], [type='text']):focus,
+input:is([type='number'], [type='text'], [type='password']):focus,
 select:focus {
   border-color: rgba(45, 217, 192, 0.65);
   box-shadow: 0 0 0 3px rgba(45, 217, 192, 0.12);
@@ -648,7 +713,7 @@ input[type="checkbox"] {
 
 .segments {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 3px;
   padding: 3px;
   background: #071019;

@@ -22,3 +22,5 @@ backend/libgermsdr_dsp.dylib
 *.sigmf-meta
 artifacts
 .DS_Store
+# Local secrets (SDR_ADMIN_PASSWORD).
+.env

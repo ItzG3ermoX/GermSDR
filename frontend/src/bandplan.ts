@@ -75,6 +75,7 @@ export const REGION1_BANDS: Band[] = [
   { lo: 144.0 * M, hi: 146.0 * M, label: '2m', kind: 'ham' },
   { lo: 156.0 * M, hi: 162.05 * M, label: 'Marine', kind: 'marine' },
   { lo: 430.0 * M, hi: 440.0 * M, label: '70cm', kind: 'ham' },
+  { lo: 446.0 * M, hi: 446.2 * M, label: 'PMR', kind: 'utility' },
 ];
 
 // Bands overlapping [lo, hi], for the visible window. Linear scan -- the list is
