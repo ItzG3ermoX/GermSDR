@@ -317,14 +317,11 @@ class DspProtocolTests(unittest.TestCase):
         from backend.dsp import DemodState, compute_waterfall_zoom, _zoom_target_nfft
         ds = DemodState()
 
-        # The target FFT grows with zoom (finer Hz/bin the deeper you zoom) and
-        # never drops below the display width (so it's at least as sharp as 1x).
-        self.assertGreaterEqual(_zoom_target_nfft(2.0, 4096), 4096)
-        self.assertGreater(
-            _zoom_target_nfft(32.0, 4096),
-            _zoom_target_nfft(4.0, 4096),
-        )
-        self.assertGreaterEqual(_zoom_target_nfft(64.0, 4096), 65536)
+        # About one row of signal, at least 8192 points, at most the display.
+        self.assertEqual(_zoom_target_nfft(1_200_000, 32768), 32768)
+        self.assertEqual(_zoom_target_nfft(600_000, 32768), 16384)
+        self.assertEqual(_zoom_target_nfft(37_500, 32768), 8192)
+        self.assertEqual(_zoom_target_nfft(37_500, 4096), 4096)
 
         sample_rate = 2_400_000
         out = None

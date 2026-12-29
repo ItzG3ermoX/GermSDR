@@ -26,7 +26,9 @@ const FRAG_SRC = `#version 300 es
   uniform float u_head;
   uniform float u_zoom;    // zoom factor >= 1
   uniform float u_pan;     // pan 0..1 (center of view)
-  uniform float u_px;      // viewport width in device pixels
+  uniform int u_rows;      // rows written so far (at most the ring size)
+  uniform float u_rowPx;   // height of one row in device pixels
+  uniform float u_height;  // viewport height in device pixels
   uniform float u_drag;    // live drag offset in screen-fraction (-1..1); shifts
                            // the visible slice horizontally WHILE dragging so the
                            // image follows the mouse before the backend re-centres.
@@ -62,7 +64,12 @@ const FRAG_SRC = `#version 300 es
     // Time axis: newest row at the TOP, scrolling downward as it ages.
     ivec2 sz = textureSize(u_wf, 0);
     // Whole rows back from the newest one; sampleDb wraps around the ring.
-    int age = min(int(v_uv.y * float(sz.y)), sz.y - 1);
+    // A row is always a whole number of pixels: no uneven, blurred lines.
+    int age = int((u_height - gl_FragCoord.y) / u_rowPx);
+    if (age >= u_rows) {
+      fragColor = texture(u_lut, vec2(0.0, 0.5));
+      return;
+    }
     int yi = int(round(u_head * float(sz.y))) - age;
 
     // PEAK (max-hold) sampling along frequency -- the key to a SHARP waterfall.
@@ -121,6 +128,9 @@ function buildProgram(gl: WebGL2RenderingContext): WebGLProgram {
   return program;
 }
 
+// Twice a 4K screen; more columns cost memory and show nothing.
+const MAX_COLUMNS = 8192;
+
 export class WaterfallRenderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
@@ -163,9 +173,8 @@ export class WaterfallRenderer {
   static readonly MIN_ZOOM = 1;
   static readonly MAX_ZOOM = 64;
 
-  // ~14 s of history at 36 rows/s: enough to be useful while still refilling
-  // quickly after a zoom/recentre clears the old-scale rows.
-  constructor(private readonly canvas: HTMLCanvasElement, fftSize: number, historyRows = 512) {
+  // One row per screen pixel, so enough rows for a 4K screen (~1 min at 36/s).
+  constructor(private readonly canvas: HTMLCanvasElement, fftSize: number, historyRows = 2048) {
     const gl = canvas.getContext('webgl2', {
       alpha: false, antialias: false, depth: false, stencil: false,
       powerPreference: 'high-performance',
@@ -174,7 +183,7 @@ export class WaterfallRenderer {
 
     this.gl = gl;
     this.sourceWidth = fftSize;
-    this.textureWidth = Math.min(fftSize, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)));
+    this.textureWidth = Math.min(fftSize, MAX_COLUMNS, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)));
     this.height = historyRows;
     this.rowBuffer = new Uint8Array(this.textureWidth);
     this.program = buildProgram(gl);
@@ -264,15 +273,7 @@ export class WaterfallRenderer {
    *  causes stretched ghost bands and hard seams for ~30 s until they scroll
    *  off. */
   clearHistory(): void {
-    const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.wfTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    const empty = new Uint8Array(this.textureWidth * this.height);
-    gl.texSubImage2D(
-      gl.TEXTURE_2D, 0, 0, 0, this.textureWidth, this.height,
-      gl.RED, gl.UNSIGNED_BYTE, empty,
-    );
-    this.writeRow = 0;
+    this.writeRow = 0; // rows not written since are not drawn
   }
 
   pushRow(bins: Uint8Array): void {
@@ -324,9 +325,10 @@ export class WaterfallRenderer {
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_pan'), 0.5);
     // While dragging, slide the slice horizontally so the image tracks the mouse.
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_drag'), this.dragOffset);
-    // Viewport width in device pixels: lets the shader peak-decimate exactly the
-    // FFT bins that fall under each pixel (sharp narrow signals, no smear).
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_px'), gl.drawingBufferWidth);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_height'), gl.drawingBufferHeight);
+    const rowPx = Math.max(1, Math.round((window.devicePixelRatio || 1) / 1.5));
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_rowPx'), rowPx);
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_rows'), Math.min(this.writeRow, this.height));
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -391,8 +393,6 @@ export class WaterfallRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const empty = new Uint8Array(this.textureWidth * this.height);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.textureWidth, this.height, gl.RED, gl.UNSIGNED_BYTE, empty);
     return texture;
   }
 

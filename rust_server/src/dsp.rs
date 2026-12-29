@@ -107,10 +107,11 @@ fn limit_denominator(value: f64, max_den: u64) -> (u32, u32) {
     }
 }
 
-fn zoom_target_nfft(zoom: f64, fft_size: usize) -> usize {
-    let want = (fft_size as f64).max(2048.0 * zoom);
-    let p2 = 1usize << (want.max(256.0).log2().ceil() as u32);
-    p2.min(131_072)
+/// Same balance as backend/dsp.py: about one row (~27 ms) of signal, but at
+/// least 8192 points. Longer FFTs blur speech and Morse into vertical streaks.
+fn zoom_target_nfft(slice_rate: f64, fft_size: usize) -> usize {
+    let per_row = 1usize << (slice_rate / 36.6).max(1.0).log2().round() as u32;
+    per_row.max(8192).min(fft_size)
 }
 
 // ---------------------------------------------------------------------------
@@ -216,24 +217,23 @@ impl WaterfallView {
         } else {
             zoom
         };
-        let target_nfft = zoom_target_nfft(perceived_zoom, fft_size);
+        let target_nfft = zoom_target_nfft(slice_rate, fft_size);
         self.acc.extend_from_slice(&narrowed);
         if self.acc.len() > target_nfft {
             let drop = self.acc.len() - target_nfft;
             self.acc.drain(0..drop);
         }
 
-        let db = if self.acc.len() < target_nfft {
+        let nfft_used = if self.acc.len() < target_nfft {
             let nacc = self.acc.len().max(1);
-            let nfft = (1usize << (nacc as f64).log2().floor() as u32).max(16);
-            let win = bh_window(nfft);
-            spectrum_db(&self.acc, &win, nfft)
+            (1usize << (nacc as f64).log2().floor() as u32).max(16)
         } else {
-            let win = bh_window(target_nfft);
-            spectrum_db(&self.acc[self.acc.len() - target_nfft..], &win, target_nfft)
+            target_nfft
         };
-        let mut db = db;
-        let nfft_used = db.len();
+        let newest = &self.acc[self.acc.len().saturating_sub(nfft_used)..];
+        // Zero-padding draws a smooth curve between the bins of a short FFT.
+        let points = if nfft_used < fft_size { nfft_used * 2 } else { nfft_used };
+        let mut db = spectrum_db(newest, &bh_window(nfft_used), points);
         // Early accumulator fill: shorter FFT bins are wider than display
         // bins; convert to display-bin noise bandwidth so first rows don't
         // appear white-hot compared with settled rows.
@@ -243,7 +243,7 @@ impl WaterfallView {
                 *v += norm_db;
             }
         }
-        let mut mapped = map_spectrum(&db, nfft_used, fft_size);
+        let mut mapped = map_spectrum(&db, points, fft_size);
         // Keep the per-bin noise floor consistent across zoom levels (bin
         // width shrinks with zoom -> +10*log10(perceived_zoom) compensation).
         let zoom_comp = 10.0 * perceived_zoom.max(1.0).log10() as f32;
@@ -418,11 +418,33 @@ mod tests {
                 bins = view.compute(&tone(freq, i * BLOCK), 32_768, FS, 0.0).0;
             }
             let max = *bins.iter().max().unwrap();
-            // 1 step = 0.78 dB, so 50 steps is about 40 dB.
+            // 1 step = 0.78 dB, so 50 steps is about 40 dB. 28 of 32768 bins is
+            // under two pixels of a 1900 px window.
             let strong: Vec<usize> =
                 (0..bins.len()).filter(|&i| bins[i] as i32 > max as i32 - 50).collect();
-            assert!(strong[strong.len() - 1] - strong[0] <= 6, "zoom {zoom}: smeared");
+            assert!(strong[strong.len() - 1] - strong[0] <= 28, "zoom {zoom}: smeared");
         }
+    }
+
+    #[test]
+    fn deep_zoom_shows_keying() {
+        // 200 ms on, 200 ms off: slow Morse has to be visible as gaps.
+        let mut view = WaterfallView::new();
+        view.set_zoom(44.0);
+        let mut levels = Vec::new();
+        for i in 0..70 {
+            let mut iq = tone(0.0, i * BLOCK);
+            for (k, s) in iq.iter_mut().enumerate() {
+                if ((i * BLOCK + k) / (FS as usize / 5)) % 2 == 1 {
+                    *s = *s * 1e-4;
+                }
+            }
+            let bins = view.compute(&iq, 32_768, FS, 0.0).0;
+            levels.push(*bins.iter().max().unwrap() as i32);
+        }
+        let settled = &levels[20..];
+        let depth = settled.iter().max().unwrap() - settled.iter().min().unwrap();
+        assert!(depth > 25, "gaps only {depth} steps deep"); // 20 dB
     }
 
     #[test]

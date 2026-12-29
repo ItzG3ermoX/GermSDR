@@ -83,7 +83,7 @@ def test_zoom_keeps_carrier_narrow_off_centre(zoom):
             zoom=zoom, pan=pan, state=state,
         )
     strong = np.flatnonzero(bins > bins.max() - 40)
-    assert strong[-1] - strong[0] <= 6  # Blackman-Harris main lobe
+    assert strong[-1] - strong[0] <= 28  # Blackman-Harris main lobe: < 2 px of 1900
     shown = centre + (int(bins.argmax()) / bins.size - 0.5) * rate
     assert abs(shown - freq) < 3 * rate / bins.size
 

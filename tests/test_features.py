@@ -269,3 +269,25 @@ def test_nfm_preset_is_offered():
     with _client(_app()) as listener:
         config = listener.post("/api/tune?cid=a", json={"mode": "NFM"}).json()["config"]
     assert (config["mode"], config["demod_bw"]) == ("nfm", 12_500)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_deep_zoom_shows_keying(monkeypatch, native):
+    """200 ms on, 200 ms off must appear as gaps, not as one blurred streak."""
+    from backend import dsp
+
+    if native and not dsp._USE_NATIVE:
+        pytest.skip("native DSP not built")
+    monkeypatch.setattr(dsp, "_USE_NATIVE", native)
+    state = dsp.DemodState()
+    rate, block = 2_400_000, 65536
+    levels = []
+    for i in range(70):
+        n = np.arange(i * block, (i + 1) * block)
+        iq = np.where(n // (rate // 5) % 2 == 0, 0.1, 1e-5).astype(np.complex64)
+        bins, _center, _rate = dsp.compute_waterfall_zoom(
+            iq, 32768, rate, 0, zoom=44.0, pan=0.5, state=state
+        )
+        levels.append(float(bins.max()))
+    settled = levels[20:]
+    assert max(settled) - min(settled) > 20

@@ -17,6 +17,8 @@ _USE_NATIVE = bool(_native.AVAILABLE)
 # The base capture rate that perceived zoom is measured against. Kept in sync
 # with state.BASE_RATE — duplicated here to avoid a circular-ish import web.
 _BASE_RATE = 2_400_000
+# Waterfall rows per second at the base rate and block size.
+_ROWS_PER_SECOND = 36.6
 
 try:
     from scipy.signal.windows import blackmanharris
@@ -287,7 +289,7 @@ def compute_waterfall_zoom(
     # target FFT and make the waterfall look less sharp after a rate switch even
     # though the visible span hasn't changed.
     perceived_zoom = float(_BASE_RATE) / float(slice_rate) if slice_rate > 0 else zoom
-    target_nfft = _zoom_target_nfft(perceived_zoom, fft_size)
+    target_nfft = _zoom_target_nfft(slice_rate, fft_size)
     bins = _accumulate_and_transform(narrowed, target_nfft, fft_size, accum_key, window, state=state)
     # Compensate PSD per-bin level for the narrower resolution bandwidth: as
     # zoom increases, bin width shrinks by ~zoom so the noise floor per bin
@@ -339,21 +341,15 @@ def _zoom_ratio(zoom: float) -> tuple[int, int]:
     return ratio.numerator, ratio.denominator
 
 
-def _zoom_target_nfft(zoom: float, fft_size: int) -> int:
-    """FFT length for the zoomed slice. To keep getting FINER Hz/bin as you zoom
-    (instead of just a smaller slice of the same coarse grid), the target grows
-    with zoom and is allowed to exceed the display width -- we then peak-reduce
-    the extra resolution onto the display, so narrow signals stay crisp. Capped
-    for cost.
+def _zoom_target_nfft(slice_rate: float, fft_size: int) -> int:
+    """FFT length for the zoomed slice: a balance of sharp in frequency and time.
 
-    Resolution intuition: span = sample_rate/zoom, so Hz/bin = sample_rate /
-    (zoom * nfft). Holding nfft constant keeps Hz/bin constant (no gain from
-    zooming). Letting nfft grow ~linearly with zoom is what actually sharpens
-    the deep-zoom view."""
-    # Grow ~linearly with zoom (finer Hz/bin), but never below the display width.
-    want = max(float(fft_size), 2048.0 * zoom)
-    p2 = 1 << int(np.ceil(np.log2(max(256.0, want))))
-    return int(min(p2, 131072))
+    An FFT of n points mixes n / slice_rate seconds into one row. Growing n with
+    the zoom made rows seconds long: speech, Morse and fading blurred into
+    vertical streaks. Use what one row lasts (~27 ms), but at least 8192 points,
+    which is already finer than the pixels of a wide screen."""
+    per_row = 1 << max(0, int(round(np.log2(max(1.0, slice_rate / _ROWS_PER_SECOND)))))
+    return int(min(fft_size, max(per_row, 8192)))
 
 
 # Per-decim accumulation buffer of narrowed (decimated) IQ, so a large FFT can
@@ -426,15 +422,18 @@ def _hi_res_bins(
 
     win = _window(nfft, window)
     norm = float(np.sum(win))
+    samples = samples[-nfft:]  # the freshest; all of it gets windowed
+    # Zero-padding draws a smooth curve between the bins of a short FFT.
+    points = nfft * 2 if nfft < out_size else nfft
     if _USE_NATIVE:
-        power_db = _native.spectrum_db(samples, win, norm, nfft)
+        power_db = _native.spectrum_db(samples, win, norm, points)
     else:
         if n < nfft:
             seg = np.zeros(nfft, dtype=np.complex64)
-            seg[:n] = samples
+            seg[: samples.size] = samples
         else:
-            seg = samples[:nfft]
-        spectrum = np.fft.fftshift(np.fft.fft(seg * win, nfft))
+            seg = samples
+        spectrum = np.fft.fftshift(np.fft.fft(seg * win, points))
         power_db = (20.0 * np.log10(np.abs(spectrum) / max(norm, 1e-9) + 1e-12)).astype(np.float32)
 
     # Early accumulator fill uses a shorter FFT whose bins are wider than the
@@ -443,7 +442,7 @@ def _hi_res_bins(
     if nfft < out_size:
         power_db = (power_db + np.float32(10.0 * np.log10(nfft / out_size))).astype(np.float32)
 
-    return _map_spectrum(power_db, nfft, out_size)
+    return _map_spectrum(power_db, points, out_size)
 
 
 def _map_spectrum(power_db: np.ndarray, nfft: int, out_size: int) -> np.ndarray:
