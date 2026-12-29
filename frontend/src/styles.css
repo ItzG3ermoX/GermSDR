@@ -1,4 +1,4 @@
-/* GermSDR — KiwiSDR / OpenWebRX-inspired console theme */
+/* GermSDR — full-width scope with one receiver panel */
 :root {
   color-scheme: dark;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -18,6 +18,7 @@
   --blue: #4aa8ff;
   --orange: #f6ad55;
   --red: #ff6b5e;
+  --spectrum-height: clamp(80px, 20vh, 190px);
   --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   background: var(--bg);
   color: var(--text);
@@ -76,9 +77,10 @@ button:active {
 
 #app {
   height: 100vh;
-  height: 100svh;
+  height: 100dvh;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   background: var(--bg);
   overflow: hidden;
 }
@@ -88,23 +90,13 @@ button:active {
 .topbar {
   display: flex;
   align-items: center;
-  gap: 22px;
-  padding: 10px 18px;
-  min-height: 64px;
+  gap: 10px;
+  min-height: 44px;
+  padding: 5px max(12px, env(safe-area-inset-right)) 5px max(12px, env(safe-area-inset-left));
+  padding-top: max(5px, env(safe-area-inset-top));
   border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, #0e1b26 0%, #0a141d 100%);
-  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.35);
-  position: relative;
-  z-index: 3;
+  background: #0a141d;
 }
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  min-width: 150px;
-}
-
 .brand-mark {
   width: 30px;
   height: 30px;
@@ -129,19 +121,15 @@ button:active {
 .brand-mark i:nth-child(3) { height: 11px; opacity: 0.85; }
 .brand-mark i:nth-child(4) { height: 6px; opacity: 0.55; }
 
-.brand-text strong {
-  display: block;
-  font-size: 1.05rem;
-  line-height: 1.1;
+.brand-name {
+  font-size: 1rem;
   letter-spacing: 0.02em;
-  color: #f2fbf9;
 }
-
 .brand-sub {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-top: 3px;
+  white-space: nowrap;
   color: var(--text-dim);
   font-size: 0.74rem;
   letter-spacing: 0.04em;
@@ -154,94 +142,18 @@ button:active {
   box-shadow: 0 0 8px rgba(45, 217, 192, 0.75);
 }
 
-.freq-hero {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-
-.freq-big {
-  font-family: var(--mono);
-  font-size: clamp(1.3rem, 2.1vw, 1.85rem);
-  font-weight: 700;
-  letter-spacing: 0.015em;
-  color: #eafffb;
-  text-shadow: 0 0 20px rgba(45, 217, 192, 0.22);
-  white-space: nowrap;
-}
-
 .readouts {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.readouts span {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: #b7ceda;
-  background: #0b1721;
-  padding: 3px 8px;
-  white-space: nowrap;
-  font-size: 0.73rem;
-  font-family: var(--mono);
-  letter-spacing: 0.02em;
-}
-
-.topbar-right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: 0 0 auto;
-}
-
-.signal-card {
-  display: grid;
-  grid-template-columns: auto 110px;
-  grid-template-rows: auto auto;
-  column-gap: 8px;
-  row-gap: 2px;
-  align-items: center;
-  padding: 6px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: #0a141d;
-}
-.signal-label {
-  font-size: 0.6rem;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  color: var(--text-faint);
-  grid-column: 1 / -1;
-}
-.sig-meter {
-  display: block;
-  width: 110px;
-  height: 7px;
-  border-radius: 5px;
-  background: #0f212d;
-  border: 1px solid #1b3344;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  gap: 14px;
+  min-width: 0;
   overflow: hidden;
-}
-.sig-bar {
-  display: block;
-  width: 0%;
-  height: 100%;
-  border-radius: 4px;
-  background: linear-gradient(90deg, #2dd9c0 0%, #f6ad55 60%, #ff6b5e 100%);
-  transition: width 0.25s ease, background 0.25s ease;
-}
-#sigReadout {
+  color: var(--text-dim);
   font-family: var(--mono);
-  font-size: 0.72rem;
-  color: #bfe9e2;
+  font-size: 0.73rem;
   white-space: nowrap;
 }
-
 button.primary {
   border: 0;
   border-radius: 9px;
@@ -269,10 +181,10 @@ button.primary svg,
   height: 17px;
 }
 .audio-btn {
+  min-width: 100px;
+  min-height: 42px;
   white-space: nowrap;
-  min-width: 132px;
 }
-
 .admin-btn {
   white-space: nowrap;
   padding: 9px 13px;
@@ -341,15 +253,16 @@ button.primary svg,
 /* ----------------------------- workspace ----------------------------- */
 
 .workspace {
+  position: relative;
   min-height: 0;
-  height: 100%;
   overflow: hidden;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 336px;
+  display: flex;
+  flex-direction: column;
 }
 
 .viewport {
   position: relative;
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -359,33 +272,36 @@ button.primary svg,
 
 .scope-top {
   flex: 0 0 auto;
-  border-bottom: 1px solid #152431;
-  background: #081019;
 }
-
+.scope-top canvas {
+  display: block;
+  width: 100%;
+}
 .band-plan {
-  height: 22px;
-  width: 100%;
+  height: 18px;
   background: #08111a;
-  border-bottom: 1px solid #13222f;
-  display: block;
 }
-
+.spectrum {
+  height: var(--spectrum-height);
+  background: #050b11;
+  cursor: crosshair;
+  touch-action: none;
+}
 .freq-strip {
-  height: 32px;
-  width: 100%;
-  background: #0a141d;
-  display: block;
+  height: 30px;
+  background: #0d1a25;
+  border-bottom: 1px solid #1b2e3d;
 }
 
 .waterfall-wrap {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
-  background: #03070b;
+  background: #000;
 }
-
 #waterfall {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   display: block;
@@ -394,6 +310,18 @@ button.primary svg,
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+}
+.zoom-badge {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(6, 14, 21, 0.8);
+  color: var(--accent-strong);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  pointer-events: none;
 }
 
 .notice {
@@ -412,40 +340,6 @@ button.primary svg,
 }
 .notice[hidden] {
   display: none;
-}
-
-.hud {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 10px;
-  display: flex;
-  gap: 7px;
-  align-items: center;
-  flex-wrap: wrap;
-  pointer-events: none;
-}
-.hud span {
-  border: 1px solid rgba(60, 96, 122, 0.55);
-  border-radius: 6px;
-  color: #cfe1ec;
-  background: rgba(6, 14, 21, 0.78);
-  padding: 4px 8px;
-  white-space: nowrap;
-  font-size: 0.72rem;
-  font-family: var(--mono);
-  backdrop-filter: blur(4px);
-}
-.hud .hud-spacer {
-  flex: 1 1 auto;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  min-width: 0;
-}
-.hud #zoomReadout {
-  color: var(--accent-strong);
-  border-color: rgba(45, 217, 192, 0.45);
 }
 
 /* Hover crosshair + frequency/dB tooltip over the waterfall. */
@@ -486,46 +380,123 @@ button.primary svg,
   display: none;
 }
 
-/* ----------------------------- sidebar ----------------------------- */
+/* --------------------------- receiver panel --------------------------- */
 
 .controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 6;
+  width: 324px;
+  /* Stay below the band plan (18), spectrum and ruler (30). */
+  max-height: calc(100% - 72px - var(--spectrum-height));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #28404f;
+  border-radius: 12px;
+  background: rgba(10, 20, 29, 0.97);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55);
+}
+
+.rx-head {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 34px;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 12px;
+}
+.rx-tuned {
   min-width: 0;
+}
+.freq-big {
+  display: block;
+  font-family: var(--mono);
+  font-size: 1.3rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: #eafffb;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.freq-big .digit:hover {
+  background: rgba(45, 217, 192, 0.28);
+  border-radius: 3px;
+}
+.rx-mode {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 0.74rem;
+}
+.panel-toggle {
+  width: 34px;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+}
+.panel-toggle:hover {
+  background: #14293a;
+}
+.panel-toggle::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.collapsed .panel-toggle::before {
+  transform: translateY(2px) rotate(-135deg);
+}
+.signal-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sig-meter {
+  flex: 1 1 auto;
+  height: 8px;
+  border-radius: 4px;
+  background: #13242f;
+  overflow: hidden;
+}
+.sig-bar {
+  display: block;
+  width: 0%;
+  height: 100%;
+  transition: width 0.25s ease, background 0.25s ease;
+}
+#sigReadout {
+  min-width: 82px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  color: #bfe9e2;
+}
+
+.rx-body {
   min-height: 0;
   overflow-y: auto;
-  padding: 12px;
+  overscroll-behavior: contain;
+  padding: 2px 12px 12px;
   display: flex;
   flex-direction: column;
   gap: 11px;
-  background: #08111a;
-  border-left: 1px solid var(--border);
 }
-
-.panel {
-  background: linear-gradient(180deg, #0e1c27 0%, #0b1620 100%);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 13px 13px 14px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+.rx-body > * {
+  flex: 0 0 auto;
 }
-
-.panel-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 0.68rem;
-  font-weight: 800;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: #7ea2b8;
-  margin-bottom: 11px;
+.collapsed .rx-body {
+  display: none;
 }
-.panel-title::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 8px rgba(45, 217, 192, 0.6);
+.rx-body > :is(.field, .band-chips) {
+  margin-bottom: 0;
 }
 
 .field {
@@ -647,15 +618,16 @@ input[type="range"]::-moz-range-thumb {
 
 input[type="checkbox"] {
   accent-color: var(--accent);
-  width: 15px;
-  height: 15px;
+  color-scheme: dark;
+  width: 16px;
+  height: 16px;
   margin: 0;
   flex: 0 0 auto;
 }
 
 .frequency-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 74px 42px;
+  grid-template-columns: minmax(0, 1fr) 76px 58px;
   gap: 7px;
 }
 #frequencyUnit {
@@ -670,7 +642,8 @@ input[type="checkbox"] {
   color: #eafffb;
 }
 .tune-btn {
-  width: 42px;
+  width: 100%;
+  font-weight: 700;
   height: 42px;
   border-radius: 9px;
   border: 1px solid rgba(45, 217, 192, 0.4);
@@ -683,10 +656,6 @@ input[type="checkbox"] {
 }
 .tune-btn:hover {
   background: linear-gradient(180deg, #1d5262 0%, #123744 100%);
-}
-.tune-btn svg {
-  width: 19px;
-  height: 19px;
 }
 
 .band-chips {
@@ -713,7 +682,7 @@ input[type="checkbox"] {
 
 .segments {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 3px;
   padding: 3px;
   background: #071019;
@@ -755,23 +724,11 @@ input[type="checkbox"] {
   padding-bottom: 7px;
 }
 
-.squelch-indicator-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 2px;
-}
 .squelch-led {
   font-size: 0.7rem;
   color: #5a7070;
   line-height: 1;
 }
-.sig-level-text {
-  font-family: var(--mono);
-  font-size: 0.7rem;
-  color: var(--text-dim);
-}
-
 .sdr-details {
   margin-top: 4px;
   margin-bottom: 0;
@@ -815,58 +772,124 @@ input[type="checkbox"] {
   line-height: 1.45;
 }
 
-/* ----------------------------- responsive ----------------------------- */
+/* ----------------------------- phones ----------------------------- */
 
-@media (max-width: 1180px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr) 310px;
-  }
-  .signal-card {
+@media (max-width: 1000px) {
+  .wide-only {
     display: none;
   }
 }
 
-@media (max-width: 860px) {
-  body {
-    overflow: auto;
+/* Low screens (a phone on its side): the panel may cover the whole height. */
+@media (max-height: 500px) {
+  .controls {
+    bottom: 6px;
+    right: max(6px, env(safe-area-inset-right));
+    max-height: calc(100% - 12px);
   }
-  #app {
-    height: auto;
-    min-height: 100svh;
-    grid-template-rows: auto auto;
-    overflow: visible;
+  .spectrum {
+    height: 70px;
   }
-  .topbar {
-    flex-wrap: wrap;
-    gap: 10px 16px;
-    padding: 10px 12px;
-  }
-  .freq-hero {
-    order: 3;
-    flex-basis: 100%;
-  }
-  .brand {
+}
+
+/* Upright phone: the panel is a sheet under the waterfall. It takes its height
+   from the waterfall instead of covering it, so tuning stays visible. */
+@media (max-width: 700px) {
+  .brand-sub {
     min-width: 0;
-    flex: 1 1 auto;
+    overflow: hidden;
   }
-  .topbar-right {
-    gap: 8px;
-  }
-  .workspace {
-    display: flex;
-    flex-direction: column;
-    height: auto;
-    overflow: visible;
-  }
-  .viewport {
-    height: 46vh;
-    min-height: 240px;
-    flex: 0 0 auto;
+  .readouts {
+    flex-shrink: 0;
+    margin-left: auto;
+    flex-grow: 0;
   }
   .controls {
-    border-left: 0;
-    border-top: 1px solid var(--border);
-    overflow: visible;
-    padding: 10px;
+    position: static;
+    width: 100%;
+    max-height: 62%;
+    flex: 0 0 auto;
+    border-width: 1px 0 0;
+    border-radius: 14px 14px 0 0;
+    box-shadow: none;
+    background: #0a141d;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .controls:not(.collapsed) {
+    height: 62%;
+  }
+  .spectrum {
+    height: clamp(64px, 14vh, 120px);
+  }
+  .rx-head {
+    grid-template-columns: minmax(0, 1fr) auto 44px;
+  }
+  .freq-big {
+    font-size: clamp(1.15rem, 6.2vw, 1.6rem);
+  }
+  .panel-toggle {
+    width: 44px;
+    height: 44px;
+  }
+  .audio-btn {
+    min-height: 46px;
+  }
+  .admin-btn {
+    min-height: 34px;
+    padding: 5px 12px;
+  }
+}
+
+/* Fingers instead of a mouse. */
+@media (pointer: coarse) {
+  .segments button {
+    min-height: 42px;
+    font-size: 0.8rem;
+  }
+  .band-chips {
+    gap: 7px;
+  }
+  .band-chips button {
+    flex: 1 1 52px;
+    min-height: 40px;
+    font-size: 0.8rem;
+  }
+  /* 16px: iOS zooms the page into any smaller field. */
+  input:is([type='number'], [type='text'], [type='password']),
+  select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  #frequencyUnit,
+  .tune-btn {
+    height: 44px;
+  }
+  input[type="range"] {
+    height: 34px;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    width: 24px;
+    height: 24px;
+    margin-top: -10px;
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 22px;
+    height: 22px;
+  }
+  .check-row,
+  .field-summary {
+    min-height: 40px;
+    margin-bottom: 0;
+    font-size: 0.88rem;
+  }
+  input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+  }
+}
+
+@media (max-width: 350px) {
+  #clientReadout {
+    display: none;
   }
 }

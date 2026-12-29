@@ -1,5 +1,6 @@
 import './styles.css';
 import { WaterfallRenderer } from './waterfall';
+import { SpectrumView } from './spectrum';
 import { bandsInRange, BAND_COLORS } from './bandplan';
 import { CLIENT_ID, connectAudio, connectWaterfall, AudioClient, WaterfallClient } from './ws-client';
 import {
@@ -16,6 +17,7 @@ import {
   computeAutoContrast,
   FrequencyUnit,
   frequencyToText,
+  niceStep,
   parseFrequency,
   sliderToZoom,
   zoomToSlider,
@@ -61,6 +63,7 @@ function clientApi(path: string): string {
 }
 
 const ui = getUi();
+const spectrum = new SpectrumView(ui.spectrum);
 
 const DEFAULT_FREQ_HZ = 100_800_000; // until the first status reply
 const FREQ_MIN_HZ = 500_000;
@@ -73,7 +76,6 @@ let waterfallClient: WaterfallClient | undefined;
 let gainNode: GainNode | undefined;
 let frameCount = 0;
 let lastFpsAt = performance.now();
-let lastSeq = 0;
 // Live tuning context from the most recent waterfall frame, used to map a
 // click position on the canvas back to an absolute frequency. This is the
 // centre/rate of the on-screen SLICE (which follows the tuned signal when
@@ -371,7 +373,6 @@ async function sendTune(changes: TuneChanges): Promise<void> {
   // Use the server's authoritative config for readouts and the bandwidth
   // slider (the backend clamps demod_bw to the mode preset range).
   const cfg = result.config;
-  ui.freqReadout.textContent = formatFrequency(tunedFreq);
   ui.modeReadout.textContent = cfg.mode.toUpperCase();
   updateBwSliderPresets(cfg.mode);
   ui.bwSlider.value = String(cfg.demod_bw / 1000);
@@ -409,6 +410,8 @@ function updateBwSliderPresets(mode: string): void {
   if (cur < p.min || cur > p.max) {
     ui.bwSlider.value = String(p.default);
   }
+  // Wide FM always takes the whole ~200 kHz channel; the slider cuts the sound.
+  ui.bwLabel.textContent = m === 'wbfm' ? 'Audio bandwidth' : 'Bandwidth';
   ui.bwSlider.title = `Demodulation bandwidth in kHz. ${m.toUpperCase()} range: ${p.min}-${p.max} kHz`;
 }
 
@@ -421,11 +424,11 @@ function updateBwReadout(): void {
 
 // Signal strength display helpers
 function updateSignalMeter(signalDb: number, squelchOpen: boolean): void {
+  // The server measures the channel only while somebody listens to it.
+  const measured = signalDb > -159;
   const clamped = Math.max(-120, Math.min(-20, signalDb));
-  const pct = ((clamped + 120) / 100) * 100;
-  ui.sigBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-  ui.sigReadout.textContent = `${signalDb.toFixed(1)} dBFS`;
-  ui.sigLevelDisplay.textContent = `${signalDb.toFixed(1)} dBFS`;
+  ui.sigBar.style.width = `${measured ? clamped + 120 : 0}%`;
+  ui.sigReadout.textContent = measured ? `${signalDb.toFixed(1)} dBFS` : '–';
   const hue = signalDb > -40 ? 120 : signalDb > -70 ? 60 : 0;
   ui.sigBar.style.background = `hsl(${hue}, 80%, 50%)`;
   if (Number(ui.squelchSlider.value) <= -150) {
@@ -494,7 +497,6 @@ async function refreshStatus(): Promise<void> {
   if (typeof status.tuned_freq === 'number') tunedFreq = status.tuned_freq;
   // Shows the tuned frequency, not the band centre; keeps a draft being typed.
   showFrequency();
-  ui.freqReadout.textContent = formatFrequency(tunedFreq);
   ui.modeReadout.textContent = status.config.mode.toUpperCase();
   // Bandwidth readout
   const bw = status.config.demod_bw || 0;
@@ -622,7 +624,6 @@ function updateVolumeOutput(): void {
 
 waterfallClient = connectWaterfall(
   (frame) => {
-    lastSeq = frame.seq;
     const prevCenter = lastCenterFreq;
     const prevRate = lastSampleRate;
     const prevRows = renderer?.rowsWritten ?? 0;
@@ -637,10 +638,12 @@ waterfallClient = connectWaterfall(
       prevRate > 0 && !dragging && !dragSettling && Math.abs(frame.centerFreq - prevCenter) > 1;
     if (prevRows > 0 && (rateChanged || centerChanged)) {
       r.clearHistory();
+      spectrum.reset();
     }
     lastCenterFreq = frame.centerFreq;
     lastSampleRate = frame.sampleRate;
     r.pushRow(frame.bins);
+    spectrum.push(frame.bins);
     lastBins = frame.bins;
 
     // Auto contrast: follow the signal distribution, smoothly (updating the
@@ -697,7 +700,7 @@ function freqToCanvasX(hz: number): number {
 function modeBand(mode: string): { lo: number; hi: number } {
   const bwHz = Math.round((Number(ui.bwSlider.value) || 0) * 1000);
   switch (mode) {
-    case 'wbfm': return { lo: -bwHz, hi: bwHz };
+    case 'wbfm': return { lo: -100_000, hi: 100_000 }; // one FM channel
     case 'nfm': return { lo: -bwHz / 2, hi: bwHz / 2 }; // channel width
     case 'am': return { lo: -bwHz, hi: bwHz };
     case 'usb': return { lo: 0, hi: bwHz || 3_000 };
@@ -733,7 +736,7 @@ function drawBandPlan(): void {
   const fHi = canvasXToFreq(1);
   const bands = bandsInRange(Math.min(fLo, fHi), Math.max(fLo, fHi));
 
-  ctx.font = '10px monospace';
+  ctx.font = `${10 * ratio}px monospace`;
   ctx.textBaseline = 'middle';
 
   if (bands.length === 0) {
@@ -781,63 +784,47 @@ function drawFreqStrip(): void {
   }
   ctx.clearRect(0, 0, strip.width, strip.height);
 
+  const { width, height } = strip;
   const freqStart = canvasXToFreq(0);
   const freqEnd = canvasXToFreq(1);
+  const span = freqEnd - freqStart;
 
-  const steps = 10;
-  ctx.fillStyle = '#9facaa';
-  ctx.font = '10px monospace';
-  for (let i = 0; i <= steps; i++) {
-    const x = (i / steps) * strip.width;
-    const freq = freqStart + (i / steps) * (freqEnd - freqStart);
-    ctx.fillRect(x, strip.height - 8, 1, 8);
-    ctx.textAlign = i === 0 ? 'left' : i === steps ? 'right' : 'center';
-    ctx.fillText(formatFrequency(freq), x, strip.height - 12);
-  }
-
-  drawBandMarker(ctx, strip.width, strip.height);
-}
-
-// Draw the demod passband + mode label at the tuned carrier.
-function drawBandMarker(ctx: CanvasRenderingContext2D, width: number, height: number): void {
-  // Mark the frequency we're actually listening to (which may sit off-centre
-  // on the waterfall now that click-to-tune doesn't recentre the band).
-  const carrier = tunedFreq;
-  const mode = selectedMode(ui.modeSegments);
-  const band = modeBand(mode);
-
-  const xLo = freqToCanvasX(carrier + band.lo) * width;
-  const xHi = freqToCanvasX(carrier + band.hi) * width;
-  const xCar = freqToCanvasX(carrier) * width;
-
-  // Passband shading.
-  ctx.fillStyle = 'rgba(38, 214, 176, 0.18)';
-  ctx.fillRect(xLo, 0, Math.max(1, xHi - xLo), height - 8);
-
-  // Passband edges.
-  ctx.fillStyle = 'rgba(38, 214, 176, 0.55)';
-  ctx.fillRect(xLo, 0, 1, height - 8);
-  ctx.fillRect(xHi, 0, 1, height - 8);
-
-  // Carrier line.
-  ctx.fillStyle = '#26d6b0';
-  ctx.fillRect(xCar - 0.5, 0, 1.5, height - 8);
-
-  // Mode + bandwidth label above the carrier.
-  const bw = band.hi - band.lo;
-  const bwText = bw >= 1000 ? `${(bw / 1000).toFixed(bw % 1000 ? 1 : 0)} kHz` : `${bw} Hz`;
-  const label = `${mode.toUpperCase()} · ${bwText}`;
-  ctx.font = 'bold 10px monospace';
+  // Round frequencies, as many as fit without touching each other.
+  const step = niceStep((span * 64 * ratio) / width);
+  const decimals = Math.max(0, Math.min(6, 6 - Math.floor(Math.log10(step) + 1e-9)));
+  ctx.font = `${11 * ratio}px monospace`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  const labelX = Math.min(width - 4, Math.max(4, xCar));
-  // Backing box for legibility.
-  const tw = ctx.measureText(label).width;
-  ctx.fillStyle = 'rgba(11, 14, 17, 0.85)';
-  ctx.fillRect(labelX - tw / 2 - 4, 1, tw + 8, 13);
-  ctx.fillStyle = '#26d6b0';
-  ctx.fillText(label, labelX, 3);
-  ctx.textBaseline = 'alphabetic';
+  const minor = step / 5;
+  for (let n = Math.ceil(freqStart / minor); n * minor <= freqEnd; n++) {
+    const freq = n * minor;
+    const x = Math.round(freqToCanvasX(freq) * width);
+    const major = n % 5 === 0;
+    ctx.fillStyle = major ? '#c5d6e0' : '#4f6878';
+    ctx.fillRect(x, 0, Math.max(1, Math.round(ratio)), (major ? 8 : 4) * ratio);
+    if (!major) continue;
+    const label = (freq / 1e6).toFixed(decimals);
+    const half = ctx.measureText(label).width / 2;
+    if (x - half < 2 * ratio || x + half > width - 2 * ratio) continue;
+    ctx.fillText(label, x, 12 * ratio);
+  }
+
+  drawPassband(ctx, width, height, 8 * ratio);
+}
+
+// Shade what we are listening to and mark its frequency. It may sit anywhere in
+// the view: click-to-tune does not recentre the band.
+function drawPassband(
+  ctx: CanvasRenderingContext2D, width: number, height: number, lineHeight = height,
+): void {
+  const ratio = window.devicePixelRatio || 1;
+  const band = modeBand(selectedMode(ui.modeSegments));
+  const xLo = freqToCanvasX(tunedFreq + band.lo) * width;
+  const xHi = freqToCanvasX(tunedFreq + band.hi) * width;
+  ctx.fillStyle = 'rgba(255, 214, 90, 0.2)';
+  ctx.fillRect(xLo, 0, Math.max(2 * ratio, xHi - xLo), height);
+  ctx.fillStyle = '#ffd65a';
+  ctx.fillRect(Math.round(freqToCanvasX(tunedFreq) * width - ratio / 2), 0, 1.5 * ratio, lineHeight);
 }
 
 function draw(): void {
@@ -847,6 +834,9 @@ function draw(): void {
   r.draw(floor, ceiling);
 
   drawBandPlan();
+  spectrum.draw(floor, ceiling, r.currentDragOffset);
+  const spectrumCtx = ui.spectrum.getContext('2d');
+  if (spectrumCtx) drawPassband(spectrumCtx, ui.spectrum.width, ui.spectrum.height);
   drawFreqStrip();
 
   // Update zoom readout
@@ -859,7 +849,7 @@ function draw(): void {
 
   const now = performance.now();
   if (now - lastFpsAt >= 1000) {
-    ui.frameReadout.textContent = `${frameCount} fps / seq ${lastSeq}`;
+    ui.frameReadout.textContent = `${frameCount} fps`;
     frameCount = 0;
     lastFpsAt = now;
   }
@@ -876,7 +866,31 @@ function frequencyUnit(): FrequencyUnit {
   return ui.frequencyUnit.value === 'kHz' ? 'kHz' : 'MHz';
 }
 
+// The big readout: every digit is its own element, so the wheel can turn it.
+function showReadout(): void {
+  const text = formatFrequency(tunedFreq);
+  if (ui.freqReadout.firstElementChild && ui.freqReadout.textContent === text) return;
+  const [digits, unit] = text.split(' ');
+  const unitHz = unit === 'MHz' ? 1e6 : unit === 'kHz' ? 1e3 : 1;
+  let place = unitHz * 10 ** (digits.split('.')[0].length - 1);
+  const parts: (Node | string)[] = [];
+  for (const char of digits) {
+    if (char === '.') {
+      parts.push(char);
+      continue;
+    }
+    const digit = document.createElement('span');
+    digit.className = 'digit';
+    digit.dataset.hz = String(Math.round(place));
+    digit.textContent = char;
+    parts.push(digit);
+    place /= 10;
+  }
+  ui.freqReadout.replaceChildren(...parts, ` ${unit}`);
+}
+
 function showFrequency(): void {
+  showReadout();
   if (editingFrequency) return;
   ui.frequencyInput.setCustomValidity('');
   ui.frequencyInput.value = frequencyToText(tunedFreq, frequencyUnit());
@@ -946,6 +960,51 @@ ui.frequencyUnit.addEventListener('change', () => {
 });
 showFrequency();
 
+// Wheel over a digit of the big readout. Turns are collected for a moment so a
+// quick spin is one request, not twenty.
+let digitTimer: number | undefined;
+ui.freqReadout.addEventListener('wheel', (event) => {
+  const step = Number((event.target as HTMLElement).dataset.hz);
+  if (!step || event.deltaY === 0) return;
+  event.preventDefault();
+  const next = tunedFreq + (event.deltaY < 0 ? step : -step);
+  if (next < FREQ_MIN_HZ || next > FREQ_MAX_HZ) return;
+  tuneCount += 1; // a status reply already on its way shows the old frequency
+  tunedFreq = next;
+  showFrequency();
+  window.clearTimeout(digitTimer);
+  digitTimer = window.setTimeout(() => safeTune({ freq: tunedFreq }), 150);
+}, { passive: false });
+
+// Receiver panel: open on a computer, folded to its first rows on a phone.
+const PANEL_KEY = 'germsdr.panelOpen';
+function openPanel(open: boolean): void {
+  ui.rxPanel.classList.toggle('collapsed', !open);
+  ui.panelToggle.setAttribute('aria-expanded', String(open));
+}
+let panelOpen = !window.matchMedia('(max-width: 700px), (max-height: 500px)').matches;
+try {
+  const saved = localStorage.getItem(PANEL_KEY);
+  if (saved !== null) panelOpen = saved === '1';
+} catch {
+  // Storage blocked: use the default for this screen.
+}
+openPanel(panelOpen);
+ui.panelToggle.addEventListener('click', () => {
+  const open = ui.rxPanel.classList.contains('collapsed');
+  openPanel(open);
+  try {
+    localStorage.setItem(PANEL_KEY, open ? '1' : '0');
+  } catch {
+    // Not remembered, nothing else to do.
+  }
+});
+ui.freqReadout.addEventListener('click', () => {
+  openPanel(true);
+  ui.frequencyInput.focus();
+  ui.frequencyInput.select();
+});
+
 // Click-to-tune: a click on the waterfall moves the listening point to the
 // frequency under the cursor WITHOUT recentring the band -- the waterfall stays
 // put and the tuning cursor moves to where you clicked. We track the press
@@ -1008,7 +1067,7 @@ let dragArmed = false;
 const activePointers = new Set<number>();
 let primaryPointerId: number | null = null;
 
-ui.canvas.addEventListener('pointerdown', (event) => {
+function onScopePress(event: PointerEvent): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return;
   activePointers.add(event.pointerId);
   if (activePointers.size > 1) {
@@ -1032,7 +1091,15 @@ ui.canvas.addEventListener('pointerdown', (event) => {
   pressY = event.clientY;
   dragArmed = true;
   dragStartX = event.clientX;
-});
+}
+// The spectrum above the waterfall tunes, pans and zooms the same way.
+for (const scope of [ui.canvas, ui.spectrum]) scope.addEventListener('pointerdown', onScopePress);
+ui.spectrum.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  const r = ensureRenderer(currentFft);
+  const anchorX = event.offsetX / Math.max(1, ui.spectrum.clientWidth);
+  r.setZoom(r.zoom * (event.deltaY < 0 ? 1.25 : 0.8), anchorX);
+}, { passive: false });
 
 window.addEventListener('pointermove', (event) => {
   if (event.pointerId !== primaryPointerId) return;
@@ -1287,7 +1354,10 @@ document.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach((slid
   slider.addEventListener('pointerup', () => window.setTimeout(() => slider.blur()));
 });
 ui.fftSelect.addEventListener('change', () => safeTune({ fft_size: Number(ui.fftSelect.value) }));
-ui.paletteSelect.addEventListener('change', () => renderer?.setColorMap(selectedPalette(ui.paletteSelect)));
+ui.paletteSelect.addEventListener('change', () => {
+  renderer?.setColorMap(selectedPalette(ui.paletteSelect));
+  spectrum.setColorMap(selectedPalette(ui.paletteSelect));
+});
 ui.floorSlider.addEventListener('input', updateRangeOutputs);
 ui.ceilingSlider.addEventListener('input', updateRangeOutputs);
 
@@ -1322,7 +1392,7 @@ ui.audioButton.addEventListener('click', async () => {
     audio.close();
     audio = undefined;
     gainNode = undefined;
-    ui.audioButton.innerHTML = '<span data-lucide="volume-2"></span>Start Audio';
+    ui.audioButton.innerHTML = '<span data-lucide="volume-2"></span>Listen';
     refreshIcons();
     return;
   }
@@ -1342,7 +1412,7 @@ ui.audioButton.addEventListener('click', async () => {
     audio.node.connect(gainNode);
     gainNode.connect(audio.ctx.destination);
 
-    ui.audioButton.innerHTML = '<span data-lucide="volume-x"></span>Stop Audio';
+    ui.audioButton.innerHTML = '<span data-lucide="volume-x"></span>Stop';
     refreshIcons();
   } catch (error) {
     showNotice(error instanceof Error ? error.message : 'audio failed');

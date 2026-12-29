@@ -80,3 +80,9 @@ export function frequencyToText(hz: number, unit: FrequencyUnit): string {
   const text = unit === 'MHz' ? (hz / 1e6).toFixed(6) : (hz / 1e3).toFixed(3);
   return unit === 'MHz' ? text.replace(/0{1,3}$/, '') : text.replace(/\.?0+$/, '');
 }
+
+/** Smallest 1, 2 or 5 times a power of ten that is at least `min`. */
+export function niceStep(min: number): number {
+  const power = 10 ** Math.floor(Math.log10(min));
+  return (([1, 2, 5].find((n) => n * power >= min) ?? 10) * power);
+}

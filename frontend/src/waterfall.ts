@@ -60,12 +60,10 @@ const FRAG_SRC = `#version 300 es
     }
 
     // Time axis: newest row at the TOP, scrolling downward as it ages.
-    float timeY = mod(u_head - v_uv.y, 1.0);
-
     ivec2 sz = textureSize(u_wf, 0);
-    // +0.5 rounds to the nearest texel row, avoiding float-precision
-    // off-by-one rows (u_head already points at the newest written row).
-    int yi = int(floor(timeY * float(sz.y) + 0.5)) % sz.y;
+    // Whole rows back from the newest one; sampleDb wraps around the ring.
+    int age = min(int(v_uv.y * float(sz.y)), sz.y - 1);
+    int yi = int(round(u_head * float(sz.y))) - age;
 
     // PEAK (max-hold) sampling along frequency -- the key to a SHARP waterfall.
     // Several FFT bins can fall under one screen pixel; if we blended them

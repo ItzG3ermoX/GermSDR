@@ -2,48 +2,30 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>GermSDR WebSDR</title>
   </head>
   <body>
     <div id="app">
       <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-          <div class="brand-text">
-            <strong>GermSDR</strong>
-            <span class="brand-sub"><span class="led"></span><span id="sourceLabel">starting</span></span>
-          </div>
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <strong class="brand-name">GermSDR</strong>
+        <span class="brand-sub"><span class="led"></span><span id="sourceLabel">starting</span></span>
+        <div class="readouts">
+          <span id="srReadout" class="wide-only">2.4 MHz</span>
+          <span id="fftReadout" class="wide-only">32768 FFT</span>
+          <span id="frameReadout" class="wide-only">0 fps</span>
+          <span id="dropReadout" class="wide-only">0 drops</span>
+          <span id="clientReadout">0 clients</span>
         </div>
-
-        <div class="freq-hero">
-          <span id="freqReadout" class="freq-big">100.800 MHz</span>
-          <div class="readouts">
-            <span id="modeReadout">WBFM</span>
-            <span id="bwReadout">15 kHz</span>
-            <span id="srReadout">2.4 MHz</span>
-            <span id="fftReadout">32768 FFT</span>
-          </div>
-        </div>
-
-        <div class="topbar-right">
-          <div class="signal-card" title="Signal strength at the tuned channel">
-            <span class="signal-label">SIGNAL</span>
-            <span id="sigMeter" class="sig-meter"><span class="sig-bar" id="sigBar"></span></span>
-            <span id="sigReadout">-90 dBFS</span>
-          </div>
-          <button id="adminButton" class="admin-btn" type="button">Log in</button>
-          <button id="audioButton" class="primary audio-btn" type="button">
-            <span data-lucide="volume-2"></span>
-            Start Audio
-          </button>
-        </div>
+        <button id="adminButton" class="admin-btn" type="button">Log in</button>
       </header>
 
       <main class="workspace">
         <section class="viewport">
           <div class="scope-top">
             <canvas id="bandPlan" class="band-plan" aria-label="Band plan"></canvas>
+            <canvas id="spectrum" class="spectrum" aria-label="Live spectrum"></canvas>
             <canvas id="freqStrip" class="freq-strip" aria-label="Frequency ruler"></canvas>
           </div>
           <div class="waterfall-wrap">
@@ -51,31 +33,45 @@
             <div id="wfCrosshair" class="wf-crosshair" hidden></div>
             <div id="wfCursorFreq" class="wf-cursor-freq" hidden></div>
             <div id="notice" class="notice" role="alert" hidden></div>
-            <div class="hud">
-              <span id="zoomReadout" class="hud-zoom" style="display:none">1.0x zoom</span>
-              <span class="hud-spacer"></span>
-              <span id="frameReadout">0 fps</span>
-              <span id="clientReadout">0 clients</span>
-              <span id="dropReadout">0 drops</span>
-            </div>
+            <span id="zoomReadout" class="zoom-badge" style="display:none">1.0x zoom</span>
           </div>
         </section>
 
-        <aside class="controls" aria-label="SDR controls">
-          <section class="panel">
-            <div class="panel-title">Tune</div>
+        <aside id="rxPanel" class="controls" aria-label="Receiver panel">
+          <div class="rx-head">
+            <div class="rx-tuned">
+              <span id="freqReadout" class="freq-big">100.800 MHz</span>
+              <span class="rx-mode"><span id="modeReadout">WBFM</span> · <span id="bwReadout">15 kHz</span></span>
+            </div>
+            <button id="audioButton" class="primary audio-btn" type="button">
+              <span data-lucide="volume-2"></span>
+              Listen
+            </button>
+            <button id="panelToggle" class="panel-toggle" type="button" aria-controls="rxBody" aria-expanded="true" aria-label="Show or hide the controls"></button>
+            <div class="signal-row" title="Signal strength at the tuned channel, measured while listening">
+              <span id="sigMeter" class="sig-meter"><span class="sig-bar" id="sigBar"></span></span>
+              <span id="sigReadout">–</span>
+            </div>
+          </div>
 
-            <div class="field">
-              <label class="field-label" for="frequencyInput">Frequency</label>
-              <div class="frequency-row">
+          <div id="rxBody" class="rx-body">
+            <div class="frequency-row">
                 <input id="frequencyInput" type="text" value="100.800" inputmode="decimal" autocomplete="off" spellcheck="false" />
                 <select id="frequencyUnit" aria-label="Frequency unit">
                   <option value="kHz">kHz</option>
                   <option value="MHz" selected>MHz</option>
                 </select>
-                <button id="tuneButton" class="tune-btn" title="Tune" aria-label="Tune" type="button" data-lucide="radio"></button>
+                <button id="tuneButton" class="tune-btn" type="button">Tune</button>
               </div>
-            </div>
+
+            <div class="segments" id="modeSegments">
+                <button type="button" data-mode="wbfm" class="active">WBFM</button>
+                <button type="button" data-mode="nfm" title="Narrow FM: PMR, CB, 2 m, 70 cm">NFM</button>
+                <button type="button" data-mode="am">AM</button>
+                <button type="button" data-mode="usb">USB</button>
+                <button type="button" data-mode="lsb">LSB</button>
+                <button type="button" data-mode="cw">CW</button>
+              </div>
 
             <div class="band-chips" aria-label="Quick bands">
               <button type="button" data-tune-freq="7100000" data-tune-mode="lsb" title="40m amateur band (7.100 MHz LSB)">40m</button>
@@ -91,98 +87,32 @@
             </div>
 
             <div class="field">
-              <span class="field-label">Mode</span>
-              <div class="segments" id="modeSegments">
-                <button type="button" data-mode="wbfm" class="active">WBFM</button>
-                <button type="button" data-mode="nfm" title="Narrow FM: PMR, CB, 2 m, 70 cm">NFM</button>
-                <button type="button" data-mode="am">AM</button>
-                <button type="button" data-mode="usb">USB</button>
-                <button type="button" data-mode="lsb">LSB</button>
-                <button type="button" data-mode="cw">CW</button>
-              </div>
-            </div>
-
-            <div class="field">
-              <div class="field-head">
-                <span class="field-label">Bandwidth</span>
-                <output id="bwOutput">15 kHz</output>
-              </div>
-              <input id="bwSlider" type="range" min="5" max="15" step="1" value="15" />
-            </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-title">Receiver</div>
-            <p id="adminHint" class="hint" hidden></p>
-
-            <div class="field">
-              <div class="field-head">
-                <span class="field-label">Gain <span class="unit">dB</span></span>
-                <output id="gainOutput">30</output>
-              </div>
-              <input id="gainSlider" type="range" min="-1" max="49" step="1" value="30" />
-            </div>
-
-            <div class="field">
-              <div class="field-head">
-                <span class="field-label">Squelch</span>
-                <output id="squelchOutput">off</output>
-              </div>
-              <input id="squelchSlider" type="range" min="-160" max="-20" step="1" value="-160" title="Squelch threshold in dBFS. -160 = off." />
-              <div class="squelch-indicator-row">
-                <span class="squelch-led" id="squelchLed" title="Squelch open/closed">●</span>
-                <span id="sigLevelDisplay" class="sig-level-text">-160 dBFS</span>
-              </div>
-            </div>
-
-            <div class="field">
-              <div class="field-head">
-                <span class="field-label">PPM correction</span>
-                <output id="ppmOutput">0</output>
-              </div>
-              <input id="ppmSlider" type="range" min="-150" max="150" step="1" value="0" title="Frequency correction in parts per million" />
-            </div>
-
-            <details class="field sdr-details">
-              <summary class="field-summary">Hardware options</summary>
-              <div class="sdr-controls-body">
-                <label class="check-row">
-                  <input id="rtlAgcCheck" type="checkbox" />
-                  <span>RTL AGC (digital)</span>
-                </label>
-                <label class="check-row" title="Pass the whole captured band at full strength. Off: 1.5 MHz filter, better next to strong stations.">
-                  <input id="wideFilterCheck" type="checkbox" />
-                  <span>Full-band tuner filter</span>
-                </label>
-                <label class="check-row">
-                  <input id="biasTeeCheck" type="checkbox" />
-                  <span>Bias-T power</span>
-                </label>
-                <label class="field compact">
-                  <span class="field-label">Direct sampling</span>
-                  <select id="directSamplingSelect">
-                    <option value="0">Off</option>
-                    <option value="1">I-channel</option>
-                    <option value="2">Q-channel</option>
-                  </select>
-                </label>
-              </div>
-            </details>
-          </section>
-
-          <section class="panel">
-            <div class="panel-title">Audio</div>
-            <div class="field">
               <div class="field-head">
                 <span class="field-label">Volume</span>
                 <output id="volumeOutput">100%</output>
               </div>
               <input id="volumeSlider" type="range" min="0" max="2" step="0.05" value="1" />
             </div>
-          </section>
 
-          <section class="panel">
-            <div class="panel-title">Waterfall</div>
+            <div class="field">
+              <div class="field-head">
+                <span class="field-label">Squelch <span class="squelch-led" id="squelchLed" title="Squelch open/closed">●</span></span>
+                <output id="squelchOutput">off</output>
+              </div>
+              <input id="squelchSlider" type="range" min="-160" max="-20" step="1" value="-160" title="Squelch threshold in dBFS. -160 = off." />
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <span id="bwLabel" class="field-label">Bandwidth</span>
+                <output id="bwOutput">15 kHz</output>
+              </div>
+              <input id="bwSlider" type="range" min="5" max="15" step="1" value="15" aria-labelledby="bwLabel" />
+            </div>
+
+            <details class="sdr-details">
+              <summary class="field-summary">Waterfall and spectrum</summary>
+              <div class="sdr-controls-body">
 
             <div class="field">
               <div class="field-head">
@@ -247,8 +177,54 @@
               </label>
             </div>
 
-            <p class="hint">Click to tune · wheel to zoom at cursor · drag to pan when zoomed · pinch on touch</p>
-          </section>
+            <p class="hint">Click or tap to tune · wheel or pinch to zoom · drag to pan when zoomed · wheel over a digit of the frequency to change it</p>
+              </div>
+            </details>
+
+            <details class="sdr-details">
+              <summary class="field-summary">Receiver hardware</summary>
+              <div class="sdr-controls-body">
+                <p id="adminHint" class="hint" hidden></p>
+                <div class="field">
+              <div class="field-head">
+                <span class="field-label">Gain <span class="unit">dB</span></span>
+                <output id="gainOutput">30</output>
+              </div>
+              <input id="gainSlider" type="range" min="-1" max="49" step="1" value="30" />
+            </div>
+
+            
+
+            <div class="field">
+              <div class="field-head">
+                <span class="field-label">PPM correction</span>
+                <output id="ppmOutput">0</output>
+              </div>
+              <input id="ppmSlider" type="range" min="-150" max="150" step="1" value="0" title="Frequency correction in parts per million" />
+            </div>
+                <label class="check-row">
+                  <input id="rtlAgcCheck" type="checkbox" />
+                  <span>RTL AGC (digital)</span>
+                </label>
+                <label class="check-row" title="Pass the whole captured band at full strength. Off: 1.5 MHz filter, better next to strong stations.">
+                  <input id="wideFilterCheck" type="checkbox" />
+                  <span>Full-band tuner filter</span>
+                </label>
+                <label class="check-row">
+                  <input id="biasTeeCheck" type="checkbox" />
+                  <span>Bias-T power</span>
+                </label>
+                <label class="field compact">
+                  <span class="field-label">Direct sampling</span>
+                  <select id="directSamplingSelect">
+                    <option value="0">Off</option>
+                    <option value="1">I-channel</option>
+                    <option value="2">Q-channel</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+          </div>
         </aside>
       </main>
     </div>

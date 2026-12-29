@@ -3,8 +3,12 @@ import { ColorMapName } from './colormap';
 
 export interface UiElements {
   canvas: HTMLCanvasElement;
+  spectrum: HTMLCanvasElement;
   freqStrip: HTMLCanvasElement;
   bandPlan: HTMLCanvasElement;
+  rxPanel: HTMLElement;
+  panelToggle: HTMLButtonElement;
+  bwLabel: HTMLElement;
   wfCrosshair: HTMLElement;
   wfCursorFreq: HTMLElement;
   frequencyInput: HTMLInputElement;
@@ -18,7 +22,6 @@ export interface UiElements {
   squelchSlider: HTMLInputElement;
   squelchOutput: HTMLOutputElement;
   squelchLed: HTMLElement;
-  sigLevelDisplay: HTMLElement;
   ppmSlider: HTMLInputElement;
   ppmOutput: HTMLOutputElement;
   zoomSlider: HTMLInputElement;
@@ -74,6 +77,10 @@ export function getUi(): UiElements {
   refreshIcons();
   return {
     canvas: byId<HTMLCanvasElement>('waterfall'),
+    spectrum: byId<HTMLCanvasElement>('spectrum'),
+    rxPanel: byId<HTMLElement>('rxPanel'),
+    panelToggle: byId<HTMLButtonElement>('panelToggle'),
+    bwLabel: byId<HTMLElement>('bwLabel'),
     freqStrip: byId<HTMLCanvasElement>('freqStrip'),
     bandPlan: byId<HTMLCanvasElement>('bandPlan'),
     wfCrosshair: byId<HTMLElement>('wfCrosshair'),
@@ -89,7 +96,6 @@ export function getUi(): UiElements {
     squelchSlider: byId<HTMLInputElement>('squelchSlider'),
     squelchOutput: byId<HTMLOutputElement>('squelchOutput'),
     squelchLed: byId<HTMLElement>('squelchLed'),
-    sigLevelDisplay: byId<HTMLElement>('sigLevelDisplay'),
     ppmSlider: byId<HTMLInputElement>('ppmSlider'),
     ppmOutput: byId<HTMLOutputElement>('ppmOutput'),
     zoomSlider: byId<HTMLInputElement>('zoomSlider'),
