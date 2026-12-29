@@ -51,6 +51,8 @@ class Settings:
     # Let every listener move the received band. There is one receiver, so it
     # moves for all of them. Gain, PPM, Bias-T etc. stay with the admin.
     public_tuning: bool = False
+    # Decoders running at once, for all listeners together. 0 turns them off.
+    max_decoders: int = 6
     admin_password: str = field(default="", repr=False)
     host: str = "0.0.0.0"
     port: int = 8080
@@ -78,6 +80,8 @@ class Settings:
             raise ValueError(
                 f"SDR_ADMIN_PASSWORD must have at least {MIN_PASSWORD_LENGTH} characters"
             )
+        if self.max_decoders < 0:
+            raise ValueError("max_decoders must not be negative")
         if self.audio_rate != 48_000:
             raise ValueError("audio_rate must be 48000 Hz")
         if not 1 <= self.port <= 65_535:
@@ -104,6 +108,7 @@ class Settings:
             source=(os.getenv("SDR_SOURCE") or cls.source).lower(),
             wide_filter=os.getenv("SDR_WIDE_FILTER", "").lower() in {"1", "true", "yes", "on"},
             public_tuning=os.getenv("SDR_PUBLIC_TUNING", "").lower() in {"1", "true", "yes", "on"},
+            max_decoders=_env_int("SDR_MAX_DECODERS", cls.max_decoders),
             admin_password=os.getenv("SDR_ADMIN_PASSWORD", ""),
             host=os.getenv("SDR_HOST", cls.host),
             port=_env_int("SDR_PORT", cls.port),

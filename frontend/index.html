@@ -92,6 +92,7 @@
             <div class="tabs" role="tablist" aria-label="Settings">
               <button type="button" role="tab" id="tab-audio" aria-controls="page-audio" aria-selected="true">Audio</button>
               <button type="button" role="tab" id="tab-wf" aria-controls="page-wf" aria-selected="false">Waterfall</button>
+              <button type="button" role="tab" id="tab-dec" aria-controls="page-dec" aria-selected="false" hidden>Decode</button>
               <button type="button" role="tab" id="tab-rf" aria-controls="page-rf" aria-selected="false">Receiver</button>
               <button type="button" role="tab" id="tab-stat" aria-controls="page-stat" aria-selected="false">Status</button>
             </div>
@@ -182,6 +183,13 @@
               </div>
             </div>
 
+            <div class="tab-page" role="tabpanel" id="page-dec" aria-labelledby="tab-dec" hidden>
+              <select id="decoderSelect" aria-label="Decoder"></select>
+              <p id="decoderHelp" class="hint"></p>
+              <div id="decoderPresets" class="dec-presets" role="group" aria-label="Usual frequencies"></div>
+              <button id="decoderToggle" class="primary dec-toggle" type="button">Start decoder</button>
+            </div>
+
             <div class="tab-page" role="tabpanel" id="page-rf" aria-labelledby="tab-rf" hidden>
               <p id="adminHint" class="hint" hidden></p>
               <div class="field">
@@ -235,6 +243,16 @@
           </div>
         </aside>
 
+        <section id="decoderPanel" class="dec-panel" aria-labelledby="decoderTitle" hidden>
+          <header>
+            <h2 id="decoderTitle"></h2>
+            <span id="decoderState" class="dec-state" role="status"></span>
+            <button id="decoderClear" class="icon-btn" type="button" title="Clear" aria-label="Clear"><i data-lucide="eraser"></i></button>
+            <button id="decoderClose" class="icon-btn" type="button" title="Stop and close" aria-label="Stop and close"><i data-lucide="x"></i></button>
+          </header>
+          <div id="decoderOutput" class="dec-output" tabindex="0"></div>
+        </section>
+
         <section id="helpPanel" class="help-panel" aria-label="Help" hidden>
           <button id="helpClose" class="icon-btn" type="button" aria-label="Close help"><i data-lucide="x"></i></button>
           <h2>How it works</h2>
@@ -243,6 +261,7 @@
             <li><b>Move:</b> drag the waterfall or the ruler.</li>
             <li><b>Fine-tune:</b> drag the yellow marker, or turn the wheel over a digit.</li>
             <li><b>Zoom:</b> wheel or two fingers.</li>
+            <li><b>Decode:</b> station names, Morse, pictures, aircraft and more in the Decode tab.</li>
             <li><b>Own labels:</b> tune to a station and press Label. They stay in this browser.</li>
             <li><b>Keys:</b> arrows tune, + and − zoom, Space starts or stops the sound.</li>
           </ul>

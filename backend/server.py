@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .auth import COOKIE_NAME, SESSION_SECONDS, AdminAuth, TooManyAttempts, is_https
 from .config import Settings
+from .decoders import SPECS, TooManyDecoders
 from .pipeline import SdrPipeline
 from .state import (
     BANDWIDTH_PRESETS,
@@ -321,6 +322,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else:
                 pipeline.audio.unsubscribe(queue)
             pipeline.unregister_client(client_key)
+
+    @app.get("/api/decoders")
+    async def decoders(request: Request) -> list[dict[str, object]]:
+        if not settings.max_decoders:
+            return []
+        admin = auth.is_admin(request)
+        return [
+            {
+                "key": spec.key, "label": spec.label, "group": spec.group, "help": spec.help,
+                "view": spec.view, "available": spec.available,
+                "allowed": admin or not spec.admin_only,
+                "presets": [dataclasses.asdict(preset) for preset in spec.presets],
+            }
+            for spec in SPECS.values()
+        ]
+
+    @app.websocket("/ws/decoder")
+    async def ws_decoder(ws: WebSocket) -> None:
+        await ws.accept()
+        cid = ws.query_params.get("cid")
+        spec = SPECS.get(ws.query_params.get("kind", ""))
+
+        async def refuse(text: str) -> None:
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                await ws.send_json({"type": "status", "state": "refused", "text": text})
+                await ws.close()
+
+        if not cid or spec is None or not settings.max_decoders:
+            return await refuse("Unknown decoder")
+        if spec.admin_only and not auth.is_admin(ws):
+            return await refuse("Pager messages are private: only the admin can read them")
+        if not spec.available:
+            return await refuse("This decoder is not installed on the server")
+
+        pipeline.register_client(cid)
+        subscription = None
+
+        async def wait_for_disconnect() -> None:
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                while True:
+                    await ws.receive()
+
+        disconnect = asyncio.create_task(wait_for_disconnect())
+        try:
+            try:
+                subscription = pipeline.decoders.subscribe(spec, cid, *pipeline.tuning_of(cid))
+            except TooManyDecoders:
+                return await refuse("Too many decoders are running, try again later")
+            while True:
+                event = asyncio.create_task(subscription.events.get())
+                done, _ = await asyncio.wait({event, disconnect}, return_when=asyncio.FIRST_COMPLETED)
+                if disconnect in done:
+                    event.cancel()
+                    break
+                await ws.send_json(event.result())
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            if subscription is not None:
+                pipeline.decoders.unsubscribe(subscription)
+            pipeline.unregister_client(cid)
+            disconnect.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disconnect
 
     frontend = Path(settings.frontend_dist)
     if frontend.exists():

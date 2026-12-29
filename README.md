@@ -138,6 +138,37 @@ default and is not replaced; the Docker image builds both the native DSP
 library and the Rust server binary (override the container command with
 `/app/germsdr-server` to run the Rust server).
 
+## Decoders
+
+The **Decode** tab reads digital signals out of the received band. Pick a
+decoder, press one of its usual frequencies or tune yourself, and press
+**Start decoder**. It follows you when you tune.
+
+| Decoder | What it shows | Needs |
+|---|---|---|
+| RDS | name and text of FM stations | built in |
+| Morse, RTTY 45, weather RTTY 50 | text | built in |
+| SSTV (Martin, Scottie, Robot, PD), weather fax | pictures | built in |
+| FT8, FT4 | amateur radio messages | `decode_ft8` (ft8_lib) |
+| APRS / packet, DTMF, ZVEI, EEA, CCIR | messages and call tones | `multimon-ng` |
+| ADS-B | aircraft with position, height, speed | `dump1090` |
+| ACARS, VDL2, HFDL | messages of aircraft | `acarsdec`, `dumpvdl2`, `dumphfdl` |
+| AIS | ships | `AIS-catcher` |
+| Sensors 433 / 868 | weather sensors, remotes, meters | `rtl_433` |
+| POCSAG, FLEX | pagers, admin only | `multimon-ng` |
+
+- The Docker image builds the programs itself. On other Linux systems run
+  `sudo tools/build-decoders.sh /opt/decoders` (the packages it needs are listed
+  in the file). On Windows only the built-in ones work.
+- Another folder: `SDR_DECODER_DIR`. Decoders at once, for all listeners
+  together: `SDR_MAX_DECODERS` (6; 0 turns them off). Listeners on the same
+  frequency share one.
+- Pager messages are meant for one person, so only the logged-in admin sees them.
+- ADS-B, ACARS, VDL2 and AIS need their own band. While you look at 1090 MHz, the
+  receiver cannot also receive FM.
+- The Rust server has no decoders yet.
+- Digital voice (DMR, D-STAR, TETRA) is not included.
+
 ## RSP1 and MSi.SDR clones
 
 `SDR_SOURCE=rsp1` receives through [libmirisdr](https://github.com/ericek111/libmirisdr-5)

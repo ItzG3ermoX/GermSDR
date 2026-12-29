@@ -20,6 +20,7 @@ from .dsp import (
     compute_waterfall_zoom,
     demodulate,
 )
+from .decoders import DecoderManager
 from .protocol import make_waterfall_frame
 from .state import RadioConfig, RadioState, View
 
@@ -140,6 +141,7 @@ class SdrPipeline:
         self._waterfall_task: asyncio.Task[None] | None = None
         self.demod_state = DemodState()
         self.source: CaptureSource = build_capture_source(self.ring, self.state, settings)
+        self.decoders = DecoderManager(settings.max_decoders)
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._seq = 0
@@ -236,6 +238,10 @@ class SdrPipeline:
         for session in self.sessions.values():
             session.offset_hz = max(-edge, min(edge, session.offset_hz - moved))
             session.view.set_pan(session.view.pan - moved / config.sample_rate)
+
+    def tuning_of(self, cid: str) -> tuple[float, str]:
+        session = self.get_session(cid)
+        return self.state.snapshot().center_freq + session.offset_hz, session.mode
 
     def others_connected(self, cid: str | None) -> bool:
         return any(client != cid for client in self._client_refs)
@@ -400,6 +406,7 @@ class SdrPipeline:
                     await task
         self._task = None
         self._waterfall_task = None
+        await self.decoders.close()
 
     async def _waterfall_publisher(self) -> None:
         """Publish paced waterfall rows without blocking the audio/DSP pump."""
@@ -481,6 +488,10 @@ class SdrPipeline:
             last_pump_rate = config.sample_rate
             last_pump_center = config.center_freq
             last_pump_offset = offset
+
+            if self.decoders.wanted:
+                self.decoders.follow(self.tuning_of)
+                self.decoders.feed(iq, config)
 
             # Audio paths: legacy global hub (sockets without cid) plus one
             # independent demodulator per client session with an audio socket.

@@ -1,3 +1,4 @@
+import { setUpDecoders } from './decoder';
 import './styles.css';
 import { WaterfallRenderer } from './waterfall';
 import { SpectrumView } from './spectrum';
@@ -557,8 +558,10 @@ const { gain } = status.config;
 // Shared receiver settings. The server enforces this; disabling them only shows
 // a listener what is out of reach.
 let isAdmin = false;
+let decoders: { refresh: () => void } | undefined;
 let canMoveBand = false;
 function showAdminState(admin: boolean, loginAvailable: boolean): void {
+  if (admin !== isAdmin) decoders?.refresh(); // some decoders are for the admin only
   isAdmin = admin;
   const adminControls = [
     ui.gainSlider, ui.ppmSlider, ui.fftSelect, ui.rtlAgcCheck, ui.biasTeeCheck,
@@ -1331,6 +1334,8 @@ ui.spectrumButton.addEventListener('click', () => {
   showSpectrum(Boolean(ui.spectrum.hidden));
   remember('spectrum', ui.spectrum.hidden ? '0' : '1');
 });
+
+decoders = setUpDecoders(tuneTo);
 
 const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
 function showTab(id: string): void {

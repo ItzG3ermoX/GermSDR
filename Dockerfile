@@ -34,11 +34,23 @@ RUN set -e; \
     build rtlsdr "$RTLSDR_REPO" "$RTLSDR_COMMIT"; \
     build mirisdr "$MIRISDR_REPO" "$MIRISDR_COMMIT"
 
+# Programs for the digital modes. Slow to build but cached: only a change of
+# the script builds them again. One that fails is left out, see its output.
+FROM python:3.11-slim-bookworm AS decoders
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates cmake git pkg-config zlib1g-dev libcjson-dev \
+    libconfig++-dev libfftw3-dev libglib2.0-dev libliquid-dev libncurses-dev \
+    libsndfile1-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY tools/build-decoders.sh /tmp/
+RUN sh /tmp/build-decoders.sh /opt/decoders
+
 FROM python:3.11-slim-bookworm AS backend
 RUN apt-get update && apt-get install -y --no-install-recommends libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=drivers /opt/sdr/ /usr/local/
 RUN ldconfig
+COPY --from=decoders /opt/decoders/ /opt/decoders/
 WORKDIR /app
 COPY requirements-sdr.txt requirements.txt ./
 RUN pip install --no-cache-dir -r requirements-sdr.txt

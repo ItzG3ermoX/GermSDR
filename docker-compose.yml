@@ -21,5 +21,6 @@ services:
       SDR_FFT: "${SDR_FFT:-8192}"
       SDR_RSP_FLAVOUR: "${SDR_RSP_FLAVOUR:-default}"
       SDR_PUBLIC_TUNING: "${SDR_PUBLIC_TUNING:-0}"
+      SDR_MAX_DECODERS: "${SDR_MAX_DECODERS:-6}"
       SDR_ADMIN_PASSWORD: "${SDR_ADMIN_PASSWORD:-}"
     restart: unless-stopped
