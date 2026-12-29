@@ -322,8 +322,8 @@ class RadioState:
                         gv = float(next_gain)
                     except (TypeError, ValueError):
                         raise ValueError(f"gain must be 'auto' or dB, got {gain!r}")
-                    if not -10.0 <= gv <= 60.0:
-                        raise ValueError(f"gain {gv} dB out of range (-10..60)")
+                    if not -10.0 <= gv <= 102.0:
+                        raise ValueError(f"gain {gv} dB out of range (-10..102)")
 
             # Demod bandwidth: if mode changed, auto-select default for new mode.
             # If explicitly provided, clamp to the new mode's preset range so

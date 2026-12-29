@@ -21,7 +21,7 @@ from .dsp import (
     demodulate,
 )
 from .protocol import make_waterfall_frame
-from .state import RadioConfig, RadioState, View, tuner_bandwidth
+from .state import RadioConfig, RadioState, View
 
 
 LOGGER = logging.getLogger(__name__)
@@ -202,18 +202,25 @@ class SdrPipeline:
     def _default_session(self) -> ClientSession:
         cfg = self.state.snapshot()
         return ClientSession(
-            offset_hz=0.0,
+            offset_hz=float(self.listen_offset()),
             mode=cfg.mode,
             demod_bw=cfg.demod_bw,
             squelch=cfg.squelch,
         )
 
-    def reset_client_offsets(self) -> None:
+    def listen_offset(self, freq: int | None = None) -> int:
+        """Where in the band a new station is put, in Hz from the centre. Not 0
+        for a tuner with a spike there."""
+        config = self.state.snapshot()
+        choose = getattr(self.source, "listen_offset", None)
+        return choose(config.center_freq if freq is None else freq, config) if choose else 0
+
+    def reset_client_offsets(self, offset: float) -> None:
         """Called when the shared hardware retunes: every client's band moved."""
-        self.state.set_tune_offset(0.0)
+        self.state.set_tune_offset(offset)
         for session in self.sessions.values():
-            session.offset_hz = 0.0
-            session.view.set_pan(0.5)
+            session.offset_hz = float(offset)
+            session.view.set_pan(self.state.pan_for(self.state.snapshot().center_freq + offset))
 
     def _scroll_band_to(self, freq_hz: float) -> None:
         """Drag past the edge: move the band, but leave every station and window
@@ -237,9 +244,8 @@ class SdrPipeline:
         """How far from the centre a station still comes in at full strength."""
         config = self.state.snapshot()
         band_edge = 0.45 * config.sample_rate
-        if not getattr(self.source, "has_tuner_filter", False):
-            return band_edge
-        return min(band_edge, tuner_bandwidth(config.sample_rate, config.wide_filter) / 2 - 100_000)
+        width = getattr(self.source, "filter_width", None)
+        return min(band_edge, width(config) / 2 - 100_000) if width else band_edge
 
     def set_client_view(
         self,
@@ -366,6 +372,7 @@ class SdrPipeline:
             "signal_strength_db": signal_db,
             "squelch_open": squelch_open,
             "device_info": device_info,
+            "max_gain": getattr(self.source, "max_gain", 49),
         }
 
     @property

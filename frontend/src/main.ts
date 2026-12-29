@@ -38,6 +38,8 @@ interface ApiStatus {
   audio_clients: number;
   total_clients?: number;
   shared_tuner?: boolean;
+  max_gain?: number;
+  device_info?: { tuner_gain?: number };
   config: {
     center_freq: number;
     sample_rate: number;
@@ -344,9 +346,9 @@ async function sendTune(changes: TuneChanges): Promise<void> {
   // In the band the window stays where the user left it (the server moves it
   // only if the station left it). If the band moved, show the new station.
   if (result.recentered) {
-    view.center = tunedFreq;
+    view.center = clampToBand(tunedFreq);
     holdView(1500);
-    const pan = 0.5 + (tunedFreq - lastHardwareCenter) / lastHardwareRate;
+    const pan = 0.5 + (view.center - lastHardwareCenter) / lastHardwareRate;
     waterfallClient?.setView(zoom, pan);
   }
 
@@ -508,8 +510,12 @@ async function refreshStatus(): Promise<void> {
   setMode(ui.modeSegments, status.config.mode);
   // Don't fight a slider the user is currently dragging.
   if (!isDraggingSlider(ui.gainSlider)) {
+    ui.gainSlider.max = String(status.max_gain ?? 49);
     ui.gainSlider.value = status.config.gain === 'auto' ? '-1' : status.config.gain;
-    ui.gainOutput.textContent = status.config.gain === '-1' || status.config.gain === 'auto' ? 'auto' : status.config.gain;
+const { gain } = status.config;
+    const automatic = gain === '-1' || gain === 'auto';
+    const chosen = status.device_info?.tuner_gain;
+    ui.gainOutput.textContent = !automatic ? gain : chosen === undefined ? 'auto' : `auto · ${chosen}`;
   }
   // Bandwidth slider
   if (!isDraggingSlider(ui.bwSlider)) {
@@ -536,6 +542,9 @@ async function refreshStatus(): Promise<void> {
     ui.ppmOutput.textContent = ppm === 0 ? '0' : `${ppm > 0 ? '+' : ''}${ppm}`;
   }
   // RTL AGC / Bias-T / Direct sampling
+  const isRtl = status.source !== 'rsp1';
+  ui.rtlAgcCheck.closest('label')!.hidden = !isRtl;
+  ui.directSamplingSelect.closest('label')!.hidden = !isRtl;
   ui.rtlAgcCheck.checked = !!status.config.rtl_agc;
   ui.biasTeeCheck.checked = !!status.config.bias_tee;
   ui.directSamplingSelect.value = String(status.config.direct_sampling || 0);

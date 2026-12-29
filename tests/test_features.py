@@ -184,7 +184,7 @@ def test_each_browser_has_its_own_zoom():
 def test_admin_alone_gets_full_strength_at_the_band_edge():
     app = _app()
     pipeline = app.state.pipeline
-    pipeline.source.has_tuner_filter = True
+    pipeline.source.filter_width = lambda c: tuner_bandwidth(c.sample_rate, c.wide_filter)
     with _client(app) as admin:
         admin.post("/api/login", json={"password": PASSWORD})
 

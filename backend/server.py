@@ -103,9 +103,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if distance > 0.45 * pipeline.state.snapshot().sample_rate:
             if not admin:
                 raise HTTPException(403, "That is outside the received band; only the admin can move it")
-            return freq
+            return freq - pipeline.listen_offset(freq)
         if admin and distance > pipeline.reach_hz() and not pipeline.others_connected(cid):
-            return freq
+            return freq - pipeline.listen_offset(freq)
         return None
 
     def _tune(cid: str | None, req: TuneRequest, admin: bool) -> dict[str, object]:
@@ -139,7 +139,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             session.squelch = squelch
 
         if center is not None:
-            pipeline.reset_client_offsets()  # the band moved for everyone
+            # The band moved: everyone lands on the new station.
+            pipeline.reset_client_offsets(req.freq - config.center_freq)
         elif req.freq is not None:
             offset = float(req.freq - config.center_freq)
             if cid is None:
@@ -220,7 +221,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     before_center = pipeline.state.snapshot().center_freq
                     pipeline.state.set_view(**view, may_retune=admin)
                     if pipeline.state.snapshot().center_freq != before_center:
-                        pipeline.reset_client_offsets()
+                        pipeline.reset_client_offsets(0)
                 except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
                     continue  # malformed message: ignore it, keep the client
                 except (WebSocketDisconnect, RuntimeError):

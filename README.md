@@ -135,20 +135,41 @@ default and is not replaced; the Docker image builds both the native DSP
 library and the Rust server binary (override the container command with
 `/app/germsdr-server` to run the Rust server).
 
-## Docker
+## RSP1 and MSi.SDR clones
 
-On Linux hosts with USB pass-through:
+`SDR_SOURCE=rsp1` receives through [libmirisdr](https://github.com/ericek111/libmirisdr-5)
+(version 4, 5 or 6), without SDRplay's own API. The Docker image contains it.
+
+- `SDR_RATE`: 1300000 to 8000000. More than 2400000 shows a wider band and
+  needs more CPU.
+- `SDR_GAIN`: 0 to 102 dB. Empty or `auto` lets the program control it.
+- `SDR_RSP_FLAVOUR`: `default`, or `sdrplay` if some bands are deaf. It selects
+  how the input filters are switched, which differs between boards.
+- On Windows put `libmirisdr.dll` next to `start.bat` and give the receiver the
+  WinUSB driver with Zadig.
+- The Rust server supports only the RTL-SDR.
+
+## Server with Docker (Debian)
+
+The kernel's TV and radio drivers take these receivers first. Turn them off once:
 
 ```bash
-docker compose up --build
+printf 'blacklist dvb_usb_rtl28xxu\nblacklist msi2500\nblacklist msi001\n' | sudo tee /etc/modprobe.d/germsdr.conf
+sudo modprobe -r dvb_usb_rtl28xxu msi2500 msi001
 ```
 
-The compose file maps `/dev/bus/usb` and starts the backend on port `8080`. Put
-the admin password into a file named `.env` next to `docker-compose.yml`:
+Then plug the receiver in again and start GermSDR:
 
-```text
-SDR_ADMIN_PASSWORD=choose-a-long-password
+```bash
+cp .env.example .env
+nano .env                       # set the password and the receiver
+docker compose up -d --build
+docker compose logs -f
 ```
+
+It listens on port `8073` (`GERMSDR_PORT`). For the sound to work it has to be
+opened over HTTPS: put a reverse proxy such as Nginx Proxy Manager in front, with
+WebSockets enabled.
 
 ## Protocol
 

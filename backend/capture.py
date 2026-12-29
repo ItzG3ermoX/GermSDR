@@ -224,7 +224,7 @@ class SimulatedCaptureSource:
 
 class RtlSdrCaptureSource:
     name = "rtl-sdr"
-    has_tuner_filter = True
+    max_gain = 49
 
     def __init__(self, ring: IQRingBuffer, state: RadioState, settings: Settings):
         self._ring = ring
@@ -263,6 +263,9 @@ class RtlSdrCaptureSource:
     @property
     def healthy(self) -> bool:
         return self._healthy
+
+    def filter_width(self, config) -> int:
+        return tuner_bandwidth(config.sample_rate, config.wide_filter)
 
     def stop(self) -> None:
         self._stop.set()
@@ -712,18 +715,41 @@ def build_capture_source(
     if settings.source in {"rtl", "rtlsdr", "rtl-sdr"}:
         return RtlSdrCaptureSource(ring, state, settings)
 
+    if settings.source in {"rsp", "rsp1", "mirisdr", "miri"}:
+        return _rsp1(ring, state, settings)
+
     try:
         from rtlsdr import RtlSdr
 
         device = RtlSdr()
         device.close()
     except ImportError:
-        LOGGER.warning("pyrtlsdr is not installed; using simulated SDR source")
-        return SimulatedCaptureSource(ring, state, settings)
+        LOGGER.warning("pyrtlsdr or librtlsdr is not installed")
     except Exception as exc:
         # Auto mode must remain usable when a driver is installed but no usable
         # dongle is attached (or it is already claimed by another process).
-        LOGGER.warning("RTL-SDR unavailable (%s); using simulated SDR source", exc)
-        return SimulatedCaptureSource(ring, state, settings)
+        LOGGER.warning("RTL-SDR unavailable (%s)", exc)
+    else:
+        return RtlSdrCaptureSource(ring, state, settings)
 
-    return RtlSdrCaptureSource(ring, state, settings)
+    from .mirisdr import device_present
+
+    if device_present():
+        return _rsp1(ring, state, settings)
+    LOGGER.warning("No receiver found; using simulated SDR source")
+    return SimulatedCaptureSource(ring, state, settings)
+
+
+def _rsp1(ring: IQRingBuffer, state: RadioState, settings: Settings) -> CaptureSource:
+    from .mirisdr import MiriSdrCaptureSource
+
+    if not os.environ.get("SDR_GAIN"):
+        # The default of 30 dB suits an RTL-SDR; here it would be nearly deaf.
+        state.update(gain="auto")
+    source = MiriSdrCaptureSource(ring, state, settings)
+    # Start next to the spike in the middle of the band, as every retune does.
+    config = state.snapshot()
+    offset = source.listen_offset(config.center_freq, config)
+    state.update(center_freq=config.center_freq - offset)
+    state.set_tune_offset(offset)
+    return source

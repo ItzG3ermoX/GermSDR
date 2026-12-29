@@ -1,18 +1,24 @@
-version: "3.9"
-
+# Settings go into a file named .env next to this one; see .env.example.
 services:
   websdr:
     build: .
     ports:
-      - "8080:8080"
-    devices:
-      - "/dev/bus/usb:/dev/bus/usb"
+      - "${GERMSDR_PORT:-8073}:8080"
+    # The whole USB tree, so a receiver that is unplugged and plugged in again
+    # is found. 189 is the kernel's number for USB devices.
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+    device_cgroup_rules:
+      - "c 189:* rwm"
     environment:
-      SDR_SOURCE: rtl
-      SDR_FREQ: "100800000"
-      SDR_RATE: "2400000"
-      SDR_GAIN: auto
-      # Put SDR_ADMIN_PASSWORD=... into a file named .env next to this one.
+      # rtl (RTL-SDR), rsp1 (RSP1 / MSi.SDR) or sim (no receiver)
+      SDR_SOURCE: "${SDR_SOURCE:-rtl}"
+      SDR_FREQ: "${SDR_FREQ:-100800000}"
+      SDR_RATE: "${SDR_RATE:-2400000}"
+      SDR_GAIN: "${SDR_GAIN:-}"
+      # 8192 looks the same on most screens as 32768 and needs a quarter of the
+      # network: about 2.5 Mbit/s per listener for the waterfall.
+      SDR_FFT: "${SDR_FFT:-8192}"
+      SDR_RSP_FLAVOUR: "${SDR_RSP_FLAVOUR:-default}"
       SDR_ADMIN_PASSWORD: "${SDR_ADMIN_PASSWORD:-}"
     restart: unless-stopped
-
