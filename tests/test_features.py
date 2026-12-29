@@ -291,3 +291,23 @@ def test_deep_zoom_shows_keying(monkeypatch, native):
         levels.append(float(bins.max()))
     settled = levels[20:]
     assert max(settled) - min(settled) > 20
+
+
+def test_drag_past_the_edge_moves_the_band_and_keeps_the_station():
+    pipeline = _app().state.pipeline
+    session = pipeline.get_session("a")
+    session.offset_hz = 300_000.0
+    start = pipeline.state.snapshot().center_freq
+    # Inside the band only the window moves.
+    pipeline.set_client_view("a", zoom=4.0, pan_hz=start + 500_000, may_retune=True)
+    assert pipeline.state.snapshot().center_freq == start
+    assert session.view.pan == pytest.approx(0.5 + 500_000 / 2_400_000)
+    # A listener stops at the edge, the admin takes the receiver along.
+    pipeline.set_client_view("a", pan_hz=start + 1_200_000, may_retune=False)
+    assert pipeline.state.snapshot().center_freq == start
+    pipeline.set_client_view("a", pan_hz=start + 1_200_000, may_retune=True)
+    assert pipeline.state.snapshot().center_freq == start + 1_200_000
+    assert session.offset_hz == -900_000 and session.view.pan == pytest.approx(0.5)
+    # The station left the band: it stops at the edge.
+    pipeline.set_client_view("a", zoom=1.0, pan_hz=start + 2_400_000, may_retune=True)
+    assert session.offset_hz == -0.45 * 2_400_000

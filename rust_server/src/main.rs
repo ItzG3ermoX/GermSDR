@@ -303,13 +303,14 @@ fn handle_view_control(
     }
     if let Some(ph) = msg.get("pan_hz").and_then(|x| x.as_f64()) {
         let half = 0.5 / v.zoom;
-        if half < 0.5 {
-            let frac = 0.5 + (ph - cfg.center_freq as f64) / cfg.sample_rate as f64;
-            v.set_pan(frac.clamp(half, 1.0 - half));
-        } else if admin {
-            shared.retune_center(ph, cfg.sample_rate as f64);
-            v.set_pan(0.5);
+        let mut frac = 0.5 + (ph - cfg.center_freq as f64) / cfg.sample_rate as f64;
+        let past_edge = (half - frac).max(frac - (1.0 - half)) > 1e-3 * half;
+        if past_edge && admin {
+            shared.scroll_band_to(ph, cfg.sample_rate as f64);
+            let center = shared.config().center_freq as f64;
+            frac = 0.5 + (ph - center) / cfg.sample_rate as f64;
         }
+        v.set_pan(frac);
     } else if let Some(p) = msg.get("pan").and_then(|x| x.as_f64()) {
         v.set_pan(p);
     }

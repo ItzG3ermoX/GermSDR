@@ -276,6 +276,10 @@ button.primary svg,
 .scope-top canvas {
   display: block;
   width: 100%;
+  touch-action: none;
+}
+:is(#waterfall, .spectrum, .freq-strip) {
+  cursor: grab;
 }
 .band-plan {
   height: 18px;
@@ -284,8 +288,6 @@ button.primary svg,
 .spectrum {
   height: var(--spectrum-height);
   background: #050b11;
-  cursor: crosshair;
-  touch-action: none;
 }
 .freq-strip {
   height: 30px;

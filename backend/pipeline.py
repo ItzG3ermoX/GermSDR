@@ -215,6 +215,21 @@ class SdrPipeline:
             session.offset_hz = 0.0
             session.view.set_pan(0.5)
 
+    def _scroll_band_to(self, freq_hz: float) -> None:
+        """Drag past the edge: move the band, but leave every station and window
+        at its frequency. One that is no longer received stops at the edge."""
+        old_offset = self.state.tune_offset
+        before = self.state.snapshot().center_freq
+        if not self.state.scroll_band_to(freq_hz):
+            return
+        config = self.state.snapshot()
+        moved = config.center_freq - before
+        edge = 0.45 * config.sample_rate
+        self.state.set_tune_offset(max(-edge, min(edge, old_offset - moved)))
+        for session in self.sessions.values():
+            session.offset_hz = max(-edge, min(edge, session.offset_hz - moved))
+            session.view.set_pan(session.view.pan - moved / config.sample_rate)
+
     def others_connected(self, cid: str | None) -> bool:
         return any(client != cid for client in self._client_refs)
 
@@ -242,10 +257,13 @@ class SdrPipeline:
             tuned = self.state.snapshot().center_freq + session.offset_hz
             session.view.set_zoom(zoom, self.state.pan_for(tuned))
         if pan_hz is not None:
-            if session.view.zoom > 1.0:
-                session.view.set_pan(self.state.pan_for(pan_hz))
-            elif may_retune and self.state.scroll_band_to(pan_hz):
-                self.reset_client_offsets()
+            pan = self.state.pan_for(pan_hz)
+            half = 0.5 / session.view.zoom
+            past_edge = max(half - pan, pan - (1.0 - half)) > 1e-3 * half
+            if past_edge and may_retune:
+                self._scroll_band_to(pan_hz)
+                pan = self.state.pan_for(pan_hz)
+            session.view.set_pan(pan)
         elif pan is not None:
             session.view.set_pan(pan)
 

@@ -21,6 +21,8 @@ export interface WaterfallClient {
   // Drag-to-pan: move the view centre to an ABSOLUTE frequency (Hz). The backend
   // converts it to the captured-band fraction (it owns the band centre/rate).
   panToHz: (hz: number) => void;
+  /** The server checks for the admin only when a socket opens. */
+  reconnect: () => void;
 }
 
 export function connectWaterfall(
@@ -67,6 +69,12 @@ export function connectWaterfall(
         window.clearTimeout(retry);
       }
       ws?.close();
+    },
+    reconnect: () => {
+      if (!ws || ws.readyState > WebSocket.OPEN) return; // already retrying
+      ws.onclose = null;
+      ws.close();
+      connect();
     },
     setView: (zoom: number, pan?: number) => {
       // When pan is omitted, change only zoom and keep the last known pan so we

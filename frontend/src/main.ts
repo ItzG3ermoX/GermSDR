@@ -76,28 +76,22 @@ let waterfallClient: WaterfallClient | undefined;
 let gainNode: GainNode | undefined;
 let frameCount = 0;
 let lastFpsAt = performance.now();
-// Live tuning context from the most recent waterfall frame, used to map a
-// click position on the canvas back to an absolute frequency. This is the
-// centre/rate of the on-screen SLICE (which follows the tuned signal when
-// zoomed), NOT necessarily the hardware centre.
-let lastCenterFreq = DEFAULT_FREQ_HZ;
-let lastSampleRate = 2_400_000;
+// What is on screen: `rate` Hz around `center`. It moves at once with a drag or
+// zoom; the server's rows follow a moment later and are drawn where they belong.
+const view = { center: DEFAULT_FREQ_HZ, rate: 2_400_000 };
+// Until then the view is ours. Afterwards it follows the server, which also
+// moves it (tuning out of the window, another admin changing the band).
+let viewHeldUntil = 0;
+function holdView(milliseconds: number): void {
+  viewHeldUntil = performance.now() + milliseconds;
+}
 // Shared hardware front-end geometry (from /api/status + /api/tune) used to
 // convert a cursor-anchored zoom into an absolute pan fraction.
 let lastHardwareCenter = DEFAULT_FREQ_HZ;
 let lastHardwareRate = 2_400_000;
 let lastBins: Uint8Array | null = null;
-
-// Can we pan the current view? Only when zoomed IN (>1x). At 1x the whole
-// captured band fills the screen -- there is no extra texture data to slide
-// into view. The old "drag retunes hardware" behaviour at 1x was buggy:
-// the local texture shift (renderer.setDragOffset) would push the image
-// off-screen (black area), and after release the settling logic would
-// compute an offset >1.0 from stale frame-center data, keeping the display
-// black. Repeated drags could compound into wild frequency jumps (24 MHz).
-function canPanView(): boolean {
-  return Boolean(renderer) && lastSampleRate > 0 && (renderer!.zoom > 1);
-}
+let lastBinsCenter = 0;
+let lastBinsRate = 1;
 
 // Auto contrast + tuned-freq state live in view-utils / below.
 // The absolute frequency we are actually listening to. With click-to-tune the
@@ -105,33 +99,28 @@ function canPanView(): boolean {
 // the captured band -- so the tuned frequency can sit off-centre on screen.
 let tunedFreq = DEFAULT_FREQ_HZ;
 
-// Debounced sender for server-side zoom/pan: scrolling fires many events, but we
-// only want to notify the backend DSP a few times per second. Uses an accumulating
-// object so a zoom scroll in the middle of a debounce that also has a pending pan
-// doesn't drop the pan — both are sent together on the next flush.
+/** Nearest view centre that keeps the window inside the received band. */
+function clampToBand(center: number): number {
+  const room = Math.max(0, (lastHardwareRate - view.rate) / 2);
+  return Math.min(lastHardwareCenter + room, Math.max(lastHardwareCenter - room, center));
+}
+
+// Zoom around the cursor. Without one (slider, keys) the tuned station keeps
+// its place on screen, or the middle does if the station is not visible.
 let viewSendTimer: number | undefined;
-interface PendingView { zoom?: number; pan?: number }
-let pendingView: PendingView = {};
-function sendView(zoom: number, pan?: number, anchorX?: number): void {
-  pendingView.zoom = zoom;
-  if (pan !== undefined) {
-    pendingView.pan = pan;
-  } else if (anchorX !== undefined && lastHardwareRate > 0) {
-    // Cursor-anchored zoom: keep the frequency under the cursor at the same
-    // screen position. pan is the view centre as a fraction of the captured
-    // hardware band [hardwareCenter ± rate/2].
-    // lastSampleRate is the current frame's slice width (Hz on screen).
-    const anchorFreq = viewCenterFreq() + (anchorX - 0.5) * lastSampleRate;
-    const anchoredPan =
-      0.5 + (anchorFreq - lastHardwareCenter) / lastHardwareRate - (anchorX - 0.5) / zoom;
-    pendingView.pan = Math.min(1, Math.max(0, anchoredPan));
-    if (renderer) renderer.pan = pendingView.pan;
-  }
-  if (viewSendTimer) return;  // timer already running, accumulates
+function zoomView(zoom: number, anchorX?: number): void {
+  const tunedX = freqToCanvasX(tunedFreq);
+  const x = anchorX ?? (tunedX >= 0 && tunedX <= 1 ? tunedX : 0.5);
+  const freq = canvasXToFreq(x);
+  view.rate = lastHardwareRate / zoom;
+  view.center = clampToBand(freq - (x - 0.5) * view.rate);
+  holdView(1500);
+  // A spin of the wheel fires many events: tell the server a few times a second.
+  if (viewSendTimer) return;
   viewSendTimer = window.setTimeout(() => {
-    waterfallClient?.setView(pendingView.zoom!, pendingView.pan);
-    pendingView = {};
     viewSendTimer = undefined;
+    const pan = 0.5 + (view.center - lastHardwareCenter) / lastHardwareRate;
+    waterfallClient?.setView(renderer?.zoom ?? 1, pan);
   }, 80);
 }
 
@@ -144,11 +133,9 @@ function ensureRenderer(fftSize: number): WaterfallRenderer {
     if (previous) {
       // The server keeps the view across an FFT-size change; so must we.
       renderer.zoom = previous.zoom;
-      renderer.pan = previous.pan;
-      renderer.setDragOffset(previous.currentDragOffset);
     }
     renderer.setColorMap(selectedPalette(ui.paletteSelect));
-    renderer.onViewChange = sendView;
+    renderer.onViewChange = zoomView;
     // When the wheel or pinch changes zoom, mirror it onto the slider so the
     // slider and the mouse-wheel zoom are always showing the same value.
     renderer.onZoomChange = syncZoomSlider;
@@ -344,30 +331,19 @@ async function sendTune(changes: TuneChanges): Promise<void> {
   // (band recentres on the new frequency). Either way it tells us the actual
   // tuned frequency, which is what we mark and zoom around.
   const result = (await response.json()) as TuneResponse;
-  tunedFreq = result.tuned_freq;
+  // Keep a newer frequency set while this request was on its way.
+  if (changes.freq === undefined || tunedFreq === changes.freq) tunedFreq = result.tuned_freq;
   showFrequency();
   lastHardwareCenter = result.config.center_freq;
   lastHardwareRate = result.config.sample_rate;
 
-  // Optimistic update for immediate post-tune clicks: after setting a freq
-  // that recentered the hardware + view, use the new tuned point as lastCenter
-  // so the very next click computes the correct relative freq from the (new)
-  // slice without waiting for the next waterfall frame.
-  // IMPORTANT: only do this when the hardware recentered. For an in-band click
-  // the slice centre hasn't moved — overwriting lastCenterFreq with the offset
-  // tuned frequency would misalign the band plan / freq ruler until the next
-  // waterfall frame arrives (~40 ms later).
+  // In the band the window stays where the user left it (the server moves it
+  // only if the station left it). If the band moved, show the new station.
   if (result.recentered) {
-    lastCenterFreq = tunedFreq;
-  }
-
-  // Do NOT send a pan here. The zoom window stays where the user left it; the
-  // backend only moves it (edge-follow) if the tuned point leaves the visible
-  // window. Sending pan=0.5 here is exactly what made the view recentre on
-  // every click. If the hardware recentred (out-of-band jump) reset zoom view.
-  if (result.recentered) {
-    renderer && (renderer.pan = 0.5);
-    waterfallClient?.setView(zoom, 0.5);
+    view.center = tunedFreq;
+    holdView(1500);
+    const pan = 0.5 + (tunedFreq - lastHardwareCenter) / lastHardwareRate;
+    waterfallClient?.setView(zoom, pan);
   }
 
   // Use the server's authoritative config for readouts and the bandwidth
@@ -388,6 +364,27 @@ function safeTune(changes: TuneChanges): void {
     // Put refused controls back to what the server really uses.
     void refreshStatus();
   });
+}
+
+// For frequencies that change quickly (marker drag, digit wheel): one request at
+// a time and always the newest value, so an older one cannot arrive last.
+let tuneAgain = false;
+let tuningQuickly = false;
+async function tuneQuickly(): Promise<void> {
+  tuneAgain = true;
+  if (tuningQuickly) return;
+  tuningQuickly = true;
+  try {
+    while (tuneAgain) {
+      tuneAgain = false;
+      await tune({ freq: tunedFreq });
+    }
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : 'tune failed');
+    void refreshStatus();
+  } finally {
+    tuningQuickly = false;
+  }
 }
 
 // Bandwidth presets per mode (kHz)
@@ -579,6 +576,7 @@ function showLoginError(message: string): void {
 ui.adminButton.addEventListener('click', () => {
   if (isAdmin) {
     void postJson('/api/logout', {})
+      .then(() => waterfallClient?.reconnect())
       .then(refreshStatus)
       .catch((error: unknown) => showNotice(error instanceof Error ? error.message : 'logout failed'));
     return;
@@ -597,6 +595,7 @@ ui.loginForm.addEventListener('submit', (event) => {
   postJson('/api/login', { password: ui.loginPassword.value })
     .then(() => {
       ui.loginDialog.close();
+      waterfallClient?.reconnect();
       return refreshStatus();
     })
     .catch((error: unknown) => showLoginError(error instanceof Error ? error.message : 'login failed'))
@@ -624,26 +623,18 @@ function updateVolumeOutput(): void {
 
 waterfallClient = connectWaterfall(
   (frame) => {
-    const prevCenter = lastCenterFreq;
-    const prevRate = lastSampleRate;
-    const prevRows = renderer?.rowsWritten ?? 0;
-    const r = ensureRenderer(frame.fftSize);
-    // The visible slice changed (zoom changes the slice sample rate; a
-    // recentre changes its centre): old history rows were recorded at a
-    // different span/dB scale, so wipe them instead of showing stretched
-    // ghost bands / hard seams while they scroll out. Skip centre-based
-    // clearing while a pan drag is active so the waterfall doesn't blank.
-    const rateChanged = prevRate > 0 && Math.abs(frame.sampleRate - prevRate) > 1;
-    const centerChanged =
-      prevRate > 0 && !dragging && !dragSettling && Math.abs(frame.centerFreq - prevCenter) > 1;
-    if (prevRows > 0 && (rateChanged || centerChanged)) {
-      r.clearHistory();
-      spectrum.reset();
+    const { centerFreq, sampleRate } = frame;
+    ensureRenderer(frame.fftSize).pushRow(frame.bins, centerFreq, sampleRate);
+    spectrum.push(frame.bins, centerFreq, sampleRate);
+    lastBinsCenter = centerFreq;
+    lastBinsRate = sampleRate;
+    const arrived = Math.abs(centerFreq - view.center) < 0.002 * view.rate
+      && Math.abs(sampleRate - view.rate) < 0.01 * view.rate;
+    if (!dragging && (arrived || performance.now() > viewHeldUntil)) {
+      view.center = centerFreq;
+      view.rate = sampleRate;
+      viewHeldUntil = 0;
     }
-    lastCenterFreq = frame.centerFreq;
-    lastSampleRate = frame.sampleRate;
-    r.pushRow(frame.bins);
-    spectrum.push(frame.bins);
     lastBins = frame.bins;
 
     // Auto contrast: follow the signal distribution, smoothly (updating the
@@ -653,15 +644,6 @@ waterfallClient = connectWaterfall(
       applyAutoContrast(frame.bins, false);
     }
 
-    // Keep the live drag shift in sync as re-centred slices arrive.
-    // IMPORTANT: while the user is actively grabbing (dragging), the mouse
-    // gesture owns the visual offset (set directly in the mousemove handler for
-    // instant response). Calling refresh here would fight the current mouse
-    // position and cause the "weird distortion / jumping" while dragging.
-    // Only converge the view when not actively dragging (or in post-release settling).
-    if (!dragging) {
-      refreshDragOffset();
-    }
     // Do NOT overwrite the tuned freq readout with the slice center every frame.
     // The main readout should reflect the demod tuned point (updated via tune response + status poll).
     // The visible range is shown in the freq strip / bandplan using canvasXToFreq.
@@ -672,27 +654,12 @@ waterfallClient = connectWaterfall(
   },
 );
 
-// Frequency at the CENTRE of what is currently on screen. Normally this is the
-// slice centre from the latest frame, but WHILE dragging the shader slides the
-// image by renderer.dragOffset (screen-fraction) before the backend re-centres.
-// We mirror that same shift here so the frequency ruler + band plan track the
-// dragged image instead of staying pinned to the not-yet-updated slice centre
-// (which made the strip look offset during a drag).
-function viewCenterFreq(): number {
-  const dragShift = (renderer?.currentDragOffset ?? 0) * lastSampleRate;
-  return lastCenterFreq - dragShift;
-}
-
-// Map a normalised canvas X (0..1, left..right) to an absolute frequency.
-// With server-side zoom the latest frame's centerFreq/sampleRate already
-// describe exactly the on-screen slice, so the canvas maps linearly across it.
+// Normalised canvas X (0..1, left..right) to absolute frequency and back.
 function canvasXToFreq(x01: number): number {
-  return viewCenterFreq() + (x01 - 0.5) * lastSampleRate;
+  return view.center + (x01 - 0.5) * view.rate;
 }
-
-// Inverse: absolute frequency -> normalised canvas X (may fall outside 0..1).
 function freqToCanvasX(hz: number): number {
-  return 0.5 + (hz - viewCenterFreq()) / lastSampleRate;
+  return 0.5 + (hz - view.center) / view.rate;
 }
 
 // Demod passband edges (Hz) relative to the tuned carrier, per mode. Uses
@@ -831,10 +798,10 @@ function draw(): void {
   const floor = Number(ui.floorSlider.value);
   const ceiling = Math.max(floor + 1, Number(ui.ceilingSlider.value));
   const r = ensureRenderer(currentFft);
-  r.draw(floor, ceiling);
+  r.draw(floor, ceiling, view.center, view.rate);
 
   drawBandPlan();
-  spectrum.draw(floor, ceiling, r.currentDragOffset);
+  spectrum.draw(floor, ceiling, view.center, view.rate);
   const spectrumCtx = ui.spectrum.getContext('2d');
   if (spectrumCtx) drawPassband(spectrumCtx, ui.spectrum.width, ui.spectrum.height);
   drawFreqStrip();
@@ -973,7 +940,7 @@ ui.freqReadout.addEventListener('wheel', (event) => {
   tunedFreq = next;
   showFrequency();
   window.clearTimeout(digitTimer);
-  digitTimer = window.setTimeout(() => safeTune({ freq: tunedFreq }), 150);
+  digitTimer = window.setTimeout(() => void tuneQuickly(), 150);
 }, { passive: false });
 
 // Receiver panel: open on a computer, folded to its first rows on a phone.
@@ -1005,222 +972,141 @@ ui.freqReadout.addEventListener('click', () => {
   ui.frequencyInput.select();
 });
 
-// Click-to-tune: a click on the waterfall moves the listening point to the
-// frequency under the cursor WITHOUT recentring the band -- the waterfall stays
-// put and the tuning cursor moves to where you clicked. We track the press
-// position only so a sloppy click that drifts a few pixels still tunes, while a
-// real drag (>5px) is ignored.
-let pressX = 0;
-let pressY = 0;
-let mousedownOnCanvas = false; // so we can reliably detect a click that started on the waterfall even if the mouseup target is not exactly the canvas element
-// Drag-to-pan state. Active only when zoomed in (>1x) -- at 1x the whole band is
-// already on screen so there's nothing to pan to. While dragging we slide the
-// current texture locally (renderer.setDragOffset) for an instant, lag-free feel
-// and stream the new view centre to the backend as an absolute frequency; on
-// release the backend delivers a re-centred slice and we clear the local shift.
+// Mouse, pen and one finger, the same on the waterfall, spectrum and ruler:
+//  - click or tap: listen to that frequency, the picture stays;
+//  - drag: move the picture and its frequencies. Past the edge of the received
+//    band the admin's receiver moves along when the button is released;
+//  - drag the yellow marker on the ruler: tune.
+// Two fingers pinch (WaterfallRenderer).
+const FREQ_STEP_WHILE_DRAGGING_MS = 120;
+const scopes = [ui.canvas, ui.spectrum, ui.freqStrip];
+const activePointers = new Set<number>();
+let press: { id: number; x: number; y: number; center: number; marker: number | null } | undefined;
 let dragging = false;
-let dragSettling = false;  // true after release until the slice reaches the
-                           // committed centre (offset converges to ~0)
-let dragPrevOffset = Number.NaN; // last settling offset (stall detection)
-let dragStartX = 0;
-let dragStartCenter = 0;   // slice centre freq (Hz) at the moment the grab began
-let dragStartRate = 0;     // slice width (Hz) at the moment the grab began
-let dragDesiredCenter = 0; // where the mouse currently wants the view centred
-// maximum safe local drag offset before committing the pan to the backend
-const DRAG_COMMIT_THRESHOLD = 0.3;
+let dragSendTimer: number | undefined;
 
-// After mouseup, smoothly converges the local texture shift to zero as the
-// backend delivers re-centred slices. Each incoming frame nudges the offset
-// closer to zero because lastCenterFreq approaches dragDesiredCenter; once
-// the difference is negligible we pin the shift to exactly 0 and stop.
-function refreshDragOffset(): void {
-  if (!renderer || lastSampleRate <= 0) return;
-  if (!dragging && !dragSettling) return;
-  const offset = (lastCenterFreq - dragDesiredCenter) / lastSampleRate;
-  if (!dragging) {
-    // The backend clamps the view at the captured-band edge while zoomed, so
-    // a drag that overshoots the edge can never reach dragDesiredCenter. If
-    // the delivered slice stops moving (offset unchanged between frames),
-    // accept the clamped slice as final; otherwise the ruler/click mapping
-    // would stay shifted and the edge texture would stay dragged off-screen.
-    const stalled = Number.isFinite(dragPrevOffset)
-      && Math.abs(offset - dragPrevOffset) < 1e-4
-      && Math.abs(offset) >= 0.002;
-    dragPrevOffset = offset;
-    if (Math.abs(offset) < 0.002 || stalled) {
-      dragDesiredCenter = lastCenterFreq;
-      renderer.setDragOffset(0);
-      dragSettling = false;
-      dragPrevOffset = Number.NaN;
-      return;
-    }
-  }
-  renderer.setDragOffset(offset);
+function onMarker(event: PointerEvent): boolean {
+  if (event.target !== ui.freqStrip) return false;
+  const width = ui.freqStrip.clientWidth;
+  const band = modeBand(selectedMode(ui.modeSegments));
+  const slack = event.pointerType === 'mouse' ? 6 : 18;
+  const x = event.offsetX;
+  return x > freqToCanvasX(tunedFreq + band.lo) * width - slack
+    && x < freqToCanvasX(tunedFreq + band.hi) * width + slack;
 }
 
-// A press ARMS a potential drag; the drag only ACTIVATES once the pointer moves
-// past a small threshold (so a click still tunes). This arm-then-activate split
-// avoids depending on a zoom read at the instant of pointerdown.
-// Pointer events unify mouse, touch and pen: a single tap tunes, a single
-// drag pans while zoomed, and multi-touch is left to the pinch-zoom handler.
-let dragArmed = false;
-const activePointers = new Set<number>();
-let primaryPointerId: number | null = null;
+function setScopeCursor(cursor: string): void {
+  for (const scope of scopes) scope.style.cursor = cursor;
+}
+
+function endPress(): void {
+  press = undefined;
+  dragging = false;
+  window.clearTimeout(dragSendTimer);
+  dragSendTimer = undefined;
+  setScopeCursor('');
+}
 
 function onScopePress(event: PointerEvent): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return;
   activePointers.add(event.pointerId);
   if (activePointers.size > 1) {
-    // Second finger: this is a pinch gesture, not a tap/drag. Cancel any
-    // in-progress single-pointer gesture and let WaterfallRenderer handle it.
-    dragArmed = false;
-    mousedownOnCanvas = false;
-    primaryPointerId = null;
-    if (dragging) {
-      dragging = false;
-      dragSettling = false;
-      dragPrevOffset = Number.NaN;
-      renderer?.setDragOffset(0);
-      ui.canvas.style.cursor = '';
-    }
+    // Second finger: a pinch, neither a tap nor a drag.
+    if (dragging) waterfallClient?.panToHz(clampToBand(view.center));
+    endPress();
     return;
   }
-  primaryPointerId = event.pointerId;
-  mousedownOnCanvas = true;
-  pressX = event.clientX;
-  pressY = event.clientY;
-  dragArmed = true;
-  dragStartX = event.clientX;
+  press = {
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    center: view.center,
+    marker: onMarker(event) ? tunedFreq : null,
+  };
 }
-// The spectrum above the waterfall tunes, pans and zooms the same way.
-for (const scope of [ui.canvas, ui.spectrum]) scope.addEventListener('pointerdown', onScopePress);
+for (const scope of scopes) scope.addEventListener('pointerdown', onScopePress);
+
+window.addEventListener('pointermove', (event) => {
+  if (!press || event.pointerId !== press.id) return;
+  if (!dragging) {
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= 5) return;
+    dragging = true;
+    setScopeCursor(press.marker === null ? 'grabbing' : 'ew-resize');
+    hideCursorOverlay();
+  }
+  const width = Math.max(1, ui.canvas.clientWidth);
+  const moved = ((event.clientX - press.x) / width) * view.rate;
+
+  if (press.marker !== null) {
+    const edge = 0.45 * lastHardwareRate;
+    const lo = Math.max(canvasXToFreq(0), lastHardwareCenter - edge);
+    const hi = Math.min(canvasXToFreq(1), lastHardwareCenter + edge);
+    tuneCount += 1; // a status reply already on its way shows the old frequency
+    tunedFreq = snapFreq(Math.min(hi, Math.max(lo, press.marker + moved)));
+    showFrequency();
+    dragSendTimer ??= window.setTimeout(() => {
+      dragSendTimer = undefined;
+      void tuneQuickly();
+    }, FREQ_STEP_WHILE_DRAGGING_MS);
+    return;
+  }
+
+  // Dragging to the right shows lower frequencies, like pulling a map.
+  const center = press.center - moved;
+  view.center = isAdmin
+    ? Math.min(FREQ_MAX_HZ, Math.max(FREQ_MIN_HZ, center))
+    : clampToBand(center);
+  // Inside the band the server follows during the drag, so data keeps coming.
+  dragSendTimer ??= window.setTimeout(() => {
+    dragSendTimer = undefined;
+    if ((renderer?.zoom ?? 1) > 1) waterfallClient?.panToHz(clampToBand(view.center));
+  }, FREQ_STEP_WHILE_DRAGGING_MS);
+});
+
+window.addEventListener('pointerup', (event) => {
+  activePointers.delete(event.pointerId);
+  if (!press || event.pointerId !== press.id) return;
+  const { marker } = press;
+  const wasDrag = dragging;
+  endPress();
+  if (!wasDrag) {
+    const rect = ui.canvas.getBoundingClientRect();
+    const x01 = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    safeTune({ freq: snapFreq(canvasXToFreq(x01)) });
+    return;
+  }
+  if (marker !== null) {
+    void tuneQuickly();
+    return;
+  }
+  holdView(2000);
+  waterfallClient?.panToHz(view.center);
+  if (Math.abs(clampToBand(view.center) - view.center) > 1e-3 * view.rate) {
+    // The receiver moves too, and with it perhaps the station.
+    tuneCount += 1;
+    lastHardwareCenter = view.center;
+    window.setTimeout(() => void refreshStatus(), 250);
+  }
+});
+
+window.addEventListener('pointercancel', (event) => {
+  activePointers.delete(event.pointerId);
+  if (press && event.pointerId === press.id) endPress();
+});
+
 ui.spectrum.addEventListener('wheel', (event) => {
   event.preventDefault();
   const r = ensureRenderer(currentFft);
   const anchorX = event.offsetX / Math.max(1, ui.spectrum.clientWidth);
   r.setZoom(r.zoom * (event.deltaY < 0 ? 1.25 : 0.8), anchorX);
 }, { passive: false });
-
-window.addEventListener('pointermove', (event) => {
-  if (event.pointerId !== primaryPointerId) return;
-  // Activate the drag the first time the pointer moves >4px while armed and
-  // zoomed in. (At 1x there's nothing to pan to, so we leave it to tune-click.)
-  if (dragArmed && !dragging) {
-    const moved = Math.hypot(event.clientX - pressX, event.clientY - pressY);
-    if (moved > 4 && canPanView()) {
-      dragging = true;
-      dragSettling = false;
-      dragPrevOffset = Number.NaN;
-      dragStartX = pressX;
-      dragStartCenter = lastCenterFreq;
-      dragStartRate = lastSampleRate;
-      dragDesiredCenter = lastCenterFreq;
-      ui.canvas.style.cursor = 'grabbing';
-    }
-  }
-  if (!dragging || !renderer) return;
-
-  const rect = ui.canvas.getBoundingClientRect();
-
-  // If the hardware capture rate changed mid-drag, re-anchor everything so the
-  // gesture stays 1:1 and can't compute a wildly off-band centre.
-  if (lastSampleRate > 0 && lastSampleRate !== dragStartRate) {
-    dragStartX = event.clientX;
-    dragStartCenter = lastCenterFreq;
-    dragStartRate = lastSampleRate;
-  }
-
-  const f = (event.clientX - dragStartX) / Math.max(1, rect.width); // screen-fraction
-  // Drag RIGHT (f > 0) reveals LOWER frequencies, so the view centre decreases.
-  dragDesiredCenter = dragStartCenter - f * dragStartRate;
-  // Slide the on-screen texture with the mouse, INSTANTLY. The offset is purely
-  // local (measured from the last commit or drag start), so the texture never
-  // shifts more than DRAG_COMMIT_THRESHOLD away from the on-screen data, and
-  // the black-band-at-the-edge artifact is bounded to ≤ threshold screen-fraction.
-  renderer.setDragOffset(f);
-
-  // Mid-drag pan commit: when the local texture shift approaches the edge of the
-  // captured slice, commit the current view centre to the backend and reset the
-  // local offset. The visual centre stays constant because we update
-  // lastCenterFreq + re-anchor the drag baseline at the same time:
-  //   before: center = lastCenterFreq - f * rate
-  //   after:  center = dragDesiredCenter - 0 * rate = dragDesiredCenter
-  // Since dragDesiredCenter = lastCenterFreq - f * rate, they are the same.
-  // The very next frame from the server will already be centred at the committed
-  // centre, so no jump-back on the next local shift.
-  if (dragging && waterfallClient && Math.abs(f) > DRAG_COMMIT_THRESHOLD) {
-    waterfallClient.panToHz(dragDesiredCenter);
-    lastCenterFreq = dragDesiredCenter;
-    dragStartCenter = dragDesiredCenter;
-    dragStartX = event.clientX;
-    renderer.setDragOffset(0);
-  }
-});
-
-window.addEventListener('pointerup', (event) => {
-  activePointers.delete(event.pointerId);
-  if (event.pointerId !== primaryPointerId) return;
-  primaryPointerId = null;
-  dragArmed = false;
-  if (dragging) {
-    dragging = false;
-    dragSettling = true; // keep converging the local shift after release
-    dragPrevOffset = Number.NaN;
-    ui.canvas.style.cursor = '';
-    // Commit the final centre. The local shift is NOT force-cleared here; it
-    // converges to zero as re-centred frames arrive (see frame handler), so
-    // there's no jump-back flash.
-    waterfallClient?.panToHz(dragDesiredCenter);
-    // Do NOT optimistically update lastCenterFreq here — that would make the
-    // very next frame compute offset=0 in refreshDragOffset and terminate
-    // settling immediately, snapping the texture back before the backend
-    // responds. The settling loop handles convergence naturally as re-centred
-    // frames arrive, and viewCenterFreq() still returns dragDesiredCenter
-    // during settling (since dragOffset * rate = lastCenterFreq - dragDesiredCenter),
-    // so click-to-tune after drag works correctly.
-    mousedownOnCanvas = false;
-    return; // a drag is never a tune click
-  }
-
-  const moved = Math.hypot(event.clientX - pressX, event.clientY - pressY);
-  if (moved > 5) return; // it was a drag/pan, not a tune click
-
-  // Click-to-tune must have started on the canvas (we use this flag because
-  // after a drag or when the cursor is on the edge/border, event.target on
-  // window mouseup may not be exactly the canvas).
-  const startedOnCanvas = mousedownOnCanvas;
-  mousedownOnCanvas = false;
-  if (!startedOnCanvas) return;
-
-  const rect = ui.canvas.getBoundingClientRect();
-  const x01 = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-  const freq = snapFreq(canvasXToFreq(x01));
-
-  // The latest frame's centerFreq/sampleRate describe exactly the on-screen
-  // slice, so canvasXToFreq maps the click linearly across it. tune() sends
-  // this to the backend, which moves the listening point there (and only
-  // recentres the hardware if it falls outside the captured band).
-  safeTune({ freq });
-});
-
-window.addEventListener('pointercancel', (event) => {
-  activePointers.delete(event.pointerId);
-  if (event.pointerId !== primaryPointerId) return;
-  primaryPointerId = null;
-  dragArmed = false;
-  mousedownOnCanvas = false;
-  if (dragging) {
-    dragging = false;
-    dragSettling = false;
-    dragPrevOffset = Number.NaN;
-    renderer?.setDragOffset(0);
-    ui.canvas.style.cursor = '';
-  }
+ui.freqStrip.addEventListener('pointermove', (event) => {
+  if (!press) ui.freqStrip.style.cursor = onMarker(event) ? 'ew-resize' : '';
 });
 
 // Hover frequency/dB readout: a thin crosshair and tooltip aligned with the
 // waterfall, band plan and ruler. Uses the same coordinate mapping as clicks,
-// so it stays accurate during zoom, drag-settling and local drag shifts.
+// so it stays accurate while zooming and dragging.
 function updateCursorOverlay(event: MouseEvent): void {
   const rect = ui.canvas.getBoundingClientRect();
   if (rect.width <= 0) return;
@@ -1230,8 +1116,8 @@ function updateCursorOverlay(event: MouseEvent): void {
   const freq = canvasXToFreq(x01);
   let label = formatFrequency(freq);
   if (lastBins && lastBins.length > 0) {
-    const idx = Math.min(lastBins.length - 1, Math.max(0, Math.floor(x01 * lastBins.length)));
-    label += ` · ${binToDb(lastBins[idx]).toFixed(0)} dB`;
+    const idx = Math.floor((0.5 + (freq - lastBinsCenter) / lastBinsRate) * lastBins.length);
+    if (idx in lastBins) label += ` · ${binToDb(lastBins[idx]).toFixed(0)} dB`;
   }
   ui.wfCursorFreq.textContent = label;
 
@@ -1254,14 +1140,10 @@ function hideCursorOverlay(): void {
 // Mouse/pen hover only (touch has no hover); also updates the grab cursor.
 ui.canvas.addEventListener('pointermove', (event) => {
   if (event.pointerType === 'touch') return;
-  if (!dragging) {
-    ui.canvas.style.cursor = canPanView() ? 'grab' : '';
-    updateCursorOverlay(event);
-  }
+  if (!dragging) updateCursorOverlay(event);
 });
 ui.canvas.addEventListener('pointerleave', (event) => {
   if (event.pointerType === 'touch') return;
-  if (!dragging) ui.canvas.style.cursor = '';
   hideCursorOverlay();
 });
 

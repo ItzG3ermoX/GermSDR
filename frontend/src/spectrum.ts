@@ -8,6 +8,8 @@ const SMOOTHING = 0.35;
 export class SpectrumView {
   private levels = new Float32Array(0); // dB per pixel column
   private fresh = true;
+  private center = 0;
+  private rate = 1;
   private lut = makeColorMap('spectrum');
 
   constructor(private readonly canvas: HTMLCanvasElement) {}
@@ -16,12 +18,11 @@ export class SpectrumView {
     this.lut = makeColorMap(name);
   }
 
-  /** Start over: the visible slice changed, old levels belong elsewhere. */
-  reset(): void {
-    this.fresh = true;
-  }
-
-  push(bins: Uint8Array): void {
+  /** Newest row, recorded at `rate` Hz around `center`. */
+  push(bins: Uint8Array, center: number, rate: number): void {
+    if (center !== this.center || rate !== this.rate) this.fresh = true;
+    this.center = center;
+    this.rate = rate;
     const width = this.canvas.width;
     if (this.levels.length !== width) {
       this.levels = new Float32Array(width);
@@ -39,8 +40,8 @@ export class SpectrumView {
     this.fresh = false;
   }
 
-  /** shift: horizontal drag offset as a fraction of the width. */
-  draw(floor: number, ceiling: number, shift: number): void {
+  /** Show `rate` Hz around `center`. */
+  draw(floor: number, ceiling: number, center: number, rate: number): void {
     const { canvas } = this;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -58,12 +59,14 @@ export class SpectrumView {
     const yOf = (db: number): number => h - ((db - lo) / (hi - lo)) * h;
 
     if (this.levels.length === w && !this.fresh) {
-      const offset = shift * w;
+      // The levels cover their own slice; put them where it is in the view.
+      const scale = this.rate / rate;
+      const left = (0.5 + (this.center - this.rate / 2 - center) / rate) * w;
       const curve = new Path2D();
-      for (let x = 0; x < w; x++) curve.lineTo(x + offset, yOf(this.levels[x]));
+      for (let x = 0; x < w; x++) curve.lineTo(left + x * scale, yOf(this.levels[x]));
       const area = new Path2D(curve);
-      area.lineTo(w + offset, h);
-      area.lineTo(offset, h);
+      area.lineTo(left + (w - 1) * scale, h);
+      area.lineTo(left, h);
       area.closePath();
 
       const gradient = ctx.createLinearGradient(0, yOf(floor), 0, yOf(ceiling));

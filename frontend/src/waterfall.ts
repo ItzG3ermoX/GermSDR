@@ -14,24 +14,23 @@ const VERT_SRC = `#version 300 es
   }
 `;
 
-// Zoom-aware fragment shader: when u_zoom > 1 we sample a narrow band of freq
-// and use NEAREST filtering override via explicit texel fetch for pixel-perfect sharpness.
+// Fragment shader: palette colour of the strongest bin under each pixel, read
+// with explicit texel fetches so nothing gets blurred.
 const FRAG_SRC = `#version 300 es
   precision highp float;
+  precision highp sampler2D;
 
   uniform sampler2D u_wf;
   uniform sampler2D u_lut;
   uniform float u_min;
   uniform float u_max;
   uniform float u_head;
-  uniform float u_zoom;    // zoom factor >= 1
-  uniform float u_pan;     // pan 0..1 (center of view)
+  uniform sampler2D u_place; // per row: view start and view width as fractions
+                             // of the frequency slice that row was recorded at
   uniform int u_rows;      // rows written so far (at most the ring size)
   uniform float u_rowPx;   // height of one row in device pixels
-  uniform float u_height;  // viewport height in device pixels
-  uniform float u_drag;    // live drag offset in screen-fraction (-1..1); shifts
-                           // the visible slice horizontally WHILE dragging so the
-                           // image follows the mouse before the backend re-centres.
+  uniform float u_height;  // viewport size in device pixels
+  uniform float u_width;
 
   in vec2 v_uv;
   out vec4 fragColor;
@@ -44,47 +43,37 @@ const FRAG_SRC = `#version 300 es
   }
 
   void main() {
-    // Map horizontal uv through zoom/pan window (server already delivers the
-    // slice, so u_zoom is 1 / u_pan is 0.5 in practice -- kept for generality).
-    float halfSpan = 0.5 / u_zoom;
-    // Subtract u_drag so dragging the mouse RIGHT slides the image right (grab-
-    // and-pull, like dragging a map).
-    float freqX = (u_pan - u_drag) - halfSpan + v_uv.x / u_zoom;
-
-    // Outside the captured slice (only possible while dragging, where freqX runs
-    // off an edge): paint the colour-map floor instead of CLAMPING to the edge
-    // texel. Clamping repeated the last column across the whole dragged-in
-    // region, which read as a stretched smear on the side. A blank floor makes
-    // it obvious that area has no data yet -- the backend fills it on release.
-    if (freqX < 0.0 || freqX > 1.0) {
-      fragColor = texture(u_lut, vec2(0.0, 0.5));
-      return;
-    }
-
-    // Time axis: newest row at the TOP, scrolling downward as it ages.
     ivec2 sz = textureSize(u_wf, 0);
-    // Whole rows back from the newest one; sampleDb wraps around the ring.
     // A row is always a whole number of pixels: no uneven, blurred lines.
     int age = int((u_height - gl_FragCoord.y) / u_rowPx);
     if (age >= u_rows) {
       fragColor = texture(u_lut, vec2(0.0, 0.5));
       return;
     }
+
+    // Whole rows back from the newest one; sampleDb wraps around the ring.
     int yi = int(round(u_head * float(sz.y))) - age;
+
+    // Every row is drawn at its true frequencies, so the history stays right
+    // while the view moves or zooms. Not recorded there: the palette's floor.
+    vec2 place = texelFetch(u_place, ivec2(0, ((yi % sz.y) + sz.y) % sz.y), 0).rg;
+    float freqX = place.r + v_uv.x * place.g;
+    if (freqX < 0.0 || freqX > 1.0) {
+      fragColor = texture(u_lut, vec2(0.0, 0.5));
+      return;
+    }
 
     // PEAK (max-hold) sampling along frequency -- the key to a SHARP waterfall.
     // Several FFT bins can fall under one screen pixel; if we blended them
     // (bilinear) a 1-bin-wide carrier would be averaged into a soft grey blob.
     // Instead we take the MAX dB over exactly the bins this pixel covers, so a
-    // narrow signal stays a crisp, full-brightness line -- like KiwiSDR. dFdx
-    // gives us the exact change in frequency-bin coordinate per screen pixel,
-    // which is robust regardless of zoom / DPR / viewport width.
+    // narrow signal stays a crisp, full-brightness line -- like KiwiSDR.
     float fx = freqX * float(sz.x);                   // bin coordinate at pixel centre
-    float binsPerPixel = max(abs(dFdx(fx)), abs(dFdy(fx)));
-    int span = clamp(int(ceil(binsPerPixel)), 1, 32);
+    float binsPerPixel = place.g * float(sz.x) / u_width;
+    int span = clamp(int(ceil(binsPerPixel)), 1, 64);
     float db = -200.0;
     int x0 = int(floor(fx - 0.5 * float(span)));
-    for (int k = 0; k < 32; k++) {
+    for (int k = 0; k < 64; k++) {
       if (k >= span) break;
       db = max(db, sampleDb(sz, x0 + k, yi));
     }
@@ -145,23 +134,17 @@ export class WaterfallRenderer {
   private readonly textureWidth: number;
   private readonly height: number;
 
-  // Logical zoom / pan: what the USER wants to see. With server-side zoom these
-  // are sent to the backend, which returns exactly that slice -- so the shader
-  // itself draws the incoming texture at 1x (see draw()).
-  zoom = 1.0;   // 1 = full view, 2 = 2x zoom, etc.
-  pan = 0.5;    // 0..1, centre of the zoomed window
+  zoom = 1.0; // what the user asked for; the server renders that slice
 
-  // Live horizontal drag offset (screen-fraction, -1..1). Non-zero only WHILE the
-  // user is grabbing the waterfall; the shader uses it to slide the current
-  // texture so the drag feels instant. Committed into `pan` (and reset to 0) on
-  // release, when the backend re-centres the captured slice.
-  private dragOffset = 0;
+  // Slice each row was recorded at, and where it lands in the current view.
+  private readonly rowCenter: Float64Array;
+  private readonly rowRate: Float64Array;
+  private readonly placement: Float32Array;
+  private readonly placeTex: WebGLTexture;
 
-  // Notified whenever the user changes the view. Pan is optional: omitted on a
-  // pure zoom change so the backend keeps its own (edge-following) pan.
-  // anchorX is the screen fraction (0..1) that should stay under the cursor
-  // for mouse-wheel/pinch zoom (main.ts turns it into an anchored pan).
-  onViewChange?: (zoom: number, pan?: number, anchorX?: number) => void;
+  // The user zoomed. anchorX is the screen fraction (0..1) that should stay
+  // under the cursor or the pinch.
+  onViewChange?: (zoom: number, anchorX?: number) => void;
 
   // Notified whenever the zoom level changes for ANY reason (wheel, pinch, or
   // a programmatic setZoom from the slider). The UI uses this to keep the zoom
@@ -186,10 +169,14 @@ export class WaterfallRenderer {
     this.textureWidth = Math.min(fftSize, MAX_COLUMNS, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)));
     this.height = historyRows;
     this.rowBuffer = new Uint8Array(this.textureWidth);
+    this.rowCenter = new Float64Array(historyRows);
+    this.rowRate = new Float64Array(historyRows);
+    this.placement = new Float32Array(historyRows * 2);
     this.program = buildProgram(gl);
     this.vao = this.createQuad();
     this.wfTex = this.createWaterfallTexture();
     this.lutTex = this.createLutTexture('spectrum');
+    this.placeTex = this.createPlacementTexture();
     this.bindStaticUniforms();
     this.setupZoomPan();
   }
@@ -244,39 +231,12 @@ export class WaterfallRenderer {
                        Math.min(WaterfallRenderer.MAX_ZOOM, next));
     if (z === this.zoom) return;
     this.zoom = z;
-    this.onViewChange?.(this.zoom, undefined, anchorX);
+    this.onViewChange?.(this.zoom, anchorX);
     this.onZoomChange?.(this.zoom);
   }
 
-  // Live drag offset in screen-fraction (-1..1): how far the visible slice is
-  // shifted horizontally while the user drags. Set during a drag, reset to 0 on
-  // release (when the backend delivers a re-centred slice). main.ts owns the
-  // drag gesture because it knows the on-screen slice's absolute frequency.
-  setDragOffset(offset: number): void {
-    this.dragOffset = offset;
-  }
-
-  // Current live drag offset (screen-fraction). main.ts reads this so the
-  // frequency ruler + band plan can shift in lockstep with the dragged image
-  // (otherwise the strip stays put while the waterfall slides -> they disagree).
-  get currentDragOffset(): number {
-    return this.dragOffset;
-  }
-
-  /** Number of rows written since creation / last clearHistory(). */
-  get rowsWritten(): number {
-    return this.writeRow;
-  }
-
-  /** Wipe the time-history ring (used when the visible slice changes, e.g.
-   *  zoom). Old rows were recorded at a different span/dB scale; keeping them
-   *  causes stretched ghost bands and hard seams for ~30 s until they scroll
-   *  off. */
-  clearHistory(): void {
-    this.writeRow = 0; // rows not written since are not drawn
-  }
-
-  pushRow(bins: Uint8Array): void {
+  /** Add the newest row, recorded at `rate` Hz around `center`. */
+  pushRow(bins: Uint8Array, center: number, rate: number): void {
     if (bins.length !== this.sourceWidth) return;
     const gl = this.gl;
     if (this.textureWidth === this.sourceWidth) {
@@ -299,10 +259,13 @@ export class WaterfallRenderer {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, this.writeRow % this.height,
       this.textureWidth, 1, gl.RED, gl.UNSIGNED_BYTE, this.rowBuffer);
+    this.rowCenter[this.writeRow % this.height] = center;
+    this.rowRate[this.writeRow % this.height] = rate;
     this.writeRow += 1;
   }
 
-  draw(dbMin: number, dbMax: number): void {
+  /** Show `rate` Hz around `center`. */
+  draw(dbMin: number, dbMax: number, center: number, rate: number): void {
     const gl = this.gl;
     this.resize();
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
@@ -319,16 +282,22 @@ export class WaterfallRenderer {
     // to it. The old write-pointer value showed the oldest/empty row on top.
     const headRow = (this.writeRow - 1 + this.height) % this.height;
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_head'), headRow / this.height);
-    // Server-side zoom: the incoming texture is already exactly the visible
-    // slice, so the shader draws it 1:1 (no GPU zoom/pan window).
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_zoom'), 1.0);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_pan'), 0.5);
-    // While dragging, slide the slice horizontally so the image tracks the mouse.
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_drag'), this.dragOffset);
+    // Worked out here in 64-bit: a GPU float cannot hold 1 GHz to the Hz.
+    const rows = Math.min(this.writeRow, this.height);
+    for (let i = 0; i < rows; i++) {
+      const start = center - rate / 2 - (this.rowCenter[i] - this.rowRate[i] / 2);
+      this.placement[2 * i] = start / this.rowRate[i];
+      this.placement[2 * i + 1] = rate / this.rowRate[i];
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.placeTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, this.height, gl.RG, gl.FLOAT, this.placement);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_width'), gl.drawingBufferWidth);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_height'), gl.drawingBufferHeight);
     const rowPx = Math.max(1, Math.round((window.devicePixelRatio || 1) / 1.5));
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_rowPx'), rowPx);
-    gl.uniform1i(gl.getUniformLocation(this.program, 'u_rows'), Math.min(this.writeRow, this.height));
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_rows'), rows);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -343,6 +312,7 @@ export class WaterfallRenderer {
     const gl = this.gl;
     gl.deleteTexture(this.wfTex);
     gl.deleteTexture(this.lutTex);
+    gl.deleteTexture(this.placeTex);
     gl.deleteVertexArray(this.vao);
     gl.deleteBuffer(this.quadBuffer);
     gl.deleteProgram(this.program);
@@ -363,6 +333,7 @@ export class WaterfallRenderer {
     gl.useProgram(this.program);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_wf'), 0);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_lut'), 1);
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_place'), 2);
   }
 
   private createQuad(): WebGLVertexArrayObject {
@@ -393,6 +364,17 @@ export class WaterfallRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  }
+
+  private createPlacementTexture(): WebGLTexture {
+    const gl = this.gl;
+    const texture = gl.createTexture();
+    if (!texture) throw new Error('failed to create placement texture');
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG32F, 1, this.height);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     return texture;
   }
 

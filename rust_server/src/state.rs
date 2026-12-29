@@ -400,7 +400,7 @@ impl Shared {
 
     /// Hardware retune for everyone: every session's listening offset resets.
     /// Must be called with the inner lock already held (lock order: inner ->
-    /// sessions everywhere) or via retune_center/reset_client_offsets.
+    /// sessions everywhere) or via scroll_band_to.
     fn reset_client_offsets_locked(&self, inner: &mut RadioInner) {
         inner.tune_offset_hz = 0.0;
         for s in self.sessions.lock().unwrap().values_mut() {
@@ -603,7 +603,9 @@ impl Shared {
     }
 
     /// Hard retune used by 1x drag-pan (clamped to the tuner range).
-    pub fn retune_center(&self, target_hz: f64, max_step: f64) {
+    /// Drag past the edge: move the band but leave every station at its
+    /// frequency; one that is no longer received stops at the edge.
+    pub fn scroll_band_to(&self, target_hz: f64, max_step: f64) {
         let mut inner = self.inner.write().unwrap();
         let center = inner.config.center_freq as f64;
         let target = (target_hz - center).clamp(-max_step, max_step) + center;
@@ -611,8 +613,13 @@ impl Shared {
             .round()
             .clamp(TUNE_MIN_HZ as f64, TUNE_MAX_HZ as f64) as i64;
         if clamped != inner.config.center_freq {
+            let moved = (clamped - inner.config.center_freq) as f64;
+            let edge = 0.45 * inner.config.sample_rate as f64;
             inner.config.center_freq = clamped;
-            self.reset_client_offsets_locked(&mut inner);
+            inner.tune_offset_hz = (inner.tune_offset_hz - moved).clamp(-edge, edge);
+            for s in self.sessions.lock().unwrap().values_mut() {
+                s.offset_hz = (s.offset_hz - moved).clamp(-edge, edge);
+            }
         }
     }
 
