@@ -694,28 +694,45 @@ def _resample_taps(up: int, down: int) -> np.ndarray:
     return (taps * np.float32(up)).astype(np.float32)
 
 
-def _agc(audio: np.ndarray, target: float = 0.3, smoothing: float = 0.2, state: DemodState = _default_state) -> np.ndarray:
-    """
-    Vectorised AGC with no block-boundary step.
+# AGC works in ~1 ms steps. Mirrored in rust_dsp (apply_agc).
+AGC_STEP = 48
+AGC_TARGET = 0.4
+AGC_PEAK = 0.95
+AGC_ATTACK_S = 0.010
+AGC_RELEASE_S = 0.300
 
-    A single gain-per-block makes the gain jump at every block edge (~37 Hz with
-    65 k blocks), which is audible as a buzz. Instead we compute this block's
-    target gain, then *ramp* the gain linearly from the previous block's gain to
-    this one across the samples. That removes both the per-sample Python loop
-    (the old lag) and the stair-step buzz.
+
+def _agc(audio: np.ndarray, audio_rate: int = DEFAULT_AUDIO_RATE, state: DemodState = _default_state) -> np.ndarray:
+    """AGC that never clips and has no block-boundary step.
+
+    The level is tracked in ~1 ms steps with fast attack and slow release. Each
+    step's gain is also limited so its own peak stays below full scale, and the
+    gain between steps is a line joining values that respect BOTH neighbours.
+    A station appearing after silence is therefore turned down from its first
+    sample; one gain per capture block used to blast ~50 ms of clipped audio.
     """
     if audio.size == 0:
         return audio.astype(np.float32)
+    x = np.asarray(audio, dtype=np.float32)
+    starts = np.arange(0, x.size, AGC_STEP)
+    lengths = np.diff(np.append(starts, x.size))
+    rms = np.sqrt(np.add.reduceat(np.square(x, dtype=np.float64), starts) / lengths)
+    peak = np.maximum.reduceat(np.abs(x), starts).astype(np.float64)
 
-    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) + 1e-9
-    # Exponential smoothing of the envelope across blocks.
-    state._agc_level = (1.0 - smoothing) * state._agc_level + smoothing * rms
-    target_gain = target / max(state._agc_level, 1e-6)
+    level = state._agc_level
+    gains = np.empty(starts.size)
+    for i, (r, p, n) in enumerate(zip(rms.tolist(), peak.tolist(), lengths.tolist())):
+        tau = AGC_ATTACK_S if r > level else AGC_RELEASE_S
+        level += (r - level) * -np.expm1(-n / (tau * audio_rate))
+        gains[i] = min(AGC_TARGET / max(level, 1e-6), AGC_PEAK / max(p, 1e-9))
+    state._agc_level = float(level)
 
-    # Linear gain ramp from last block's gain -> this block's gain.
-    ramp = np.linspace(state._agc_gain, target_gain, audio.size, dtype=np.float32)
-    state._agc_gain = target_gain
-    return np.clip(audio * ramp, -1.0, 1.0).astype(np.float32)
+    left = np.minimum(gains, np.concatenate(([state._agc_gain], gains[:-1])))
+    right = np.minimum(gains, np.append(gains[1:], gains[-1]))
+    state._agc_gain = float(gains[-1])
+    frac = (np.arange(x.size) - np.repeat(starts, lengths)) / np.repeat(lengths, lengths)
+    ramp = np.repeat(left, lengths) + np.repeat(right - left, lengths) * frac
+    return (x * ramp).astype(np.float32)
 
 
 def _decimate(audio: np.ndarray, sample_rate: int, audio_rate: int) -> np.ndarray:
@@ -911,6 +928,8 @@ def _fm_gain(audio: np.ndarray, target: float = 0.25, state: DemodState = _defau
 # audio rate (48 kHz) comfortably passes it while isolating the channel from the
 # rest of the captured band before the envelope detector.
 AM_IF_RATE = 48_000
+# Carrier-removal pole: ~15 Hz corner at the 48 kHz IF. Mirrored in rust_dsp.
+AM_DC_POLE = 0.998
 
 
 def _am_channel_taps(if_rate: int, bandwidth_hz: int) -> np.ndarray | None:
@@ -938,7 +957,9 @@ def demodulate_am(
         iq_if = _filter_complex_stateful(pre, iq_if, state=state)
     state._last_if_power_db = _signal_power_db(iq_if)
     envelope = np.abs(iq_if).astype(np.float32)
-    envelope -= float(envelope.mean())
+    # Remove the carrier with a continuous filter. Subtracting each block's mean
+    # put a step at every block edge and distorted low notes.
+    envelope = _dc_block(envelope, r=AM_DC_POLE, state=state)
     audio_dec = _decimate(envelope, if_rate, audio_rate)
     bw = max(500, min(bandwidth_hz, audio_rate // 2 - 500))
     audio_filt = _lfilter_stateful(_lowpass(audio_rate, bw), audio_dec, state=state)

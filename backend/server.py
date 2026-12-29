@@ -20,6 +20,7 @@ from .state import (
     VALID_MODES,
     RadioState,
     default_bandwidth,
+    validate_squelch,
 )
 
 
@@ -60,7 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, object]:
         # Liveness/probe: never touches the tuner, safe for load balancers.
         # Include capture-source health so a dead dongle doesn't report healthy.
-        return {"ok": True, "running": pipeline._running and pipeline.source.healthy}
+        return {"ok": True, "running": pipeline.running}
 
     @app.get("/api/status")
     async def status(cid: str | None = None) -> dict[str, object]:
@@ -145,7 +146,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             next_bw = session.demod_bw
         preset = BANDWIDTH_PRESETS[next_mode]
         next_bw = max(preset["min"], min(preset["max"], next_bw))
-        next_squelch = session.squelch if req.squelch is None else float(req.squelch)
+        next_squelch = session.squelch if req.squelch is None else validate_squelch(req.squelch)
 
         recentered = False
         new_center: int | None = None

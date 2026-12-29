@@ -33,7 +33,7 @@ _f32_p = ctypes.POINTER(ctypes.c_float)
 # Must match DSP_ABI_VERSION in rust_dsp/src/lib.rs. Bumped whenever the meaning
 # of the taps/parameters passed to the library changes, so a stale build is
 # rejected (NumPy fallback) instead of silently producing wrong audio.
-ABI_VERSION = 2
+ABI_VERSION = 3
 
 
 def _library_names() -> tuple[str, ...]:

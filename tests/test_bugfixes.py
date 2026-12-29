@@ -193,3 +193,158 @@ def test_auto_source_uses_working_dongle(monkeypatch):
     monkeypatch.setitem(sys.modules, "rtlsdr", types.SimpleNamespace(RtlSdr=RtlSdr))
     source = build_capture_source(IQRingBuffer(2, 16), _state(), Settings(source="auto"))
     assert source.name == "rtl-sdr"
+
+
+def _fake_librtlsdr(monkeypatch, state, source_kwargs=None):
+    """RtlSdrCaptureSource wired to an in-memory dongle with a slow tuner."""
+    import sys
+    import threading
+    import time
+    import types
+
+    hw = types.SimpleNamespace(freq=0, closed=0, starts=0)
+
+    class Lib:
+        run = False
+
+        def rtlsdr_cancel_async(self, _dev):
+            if not self.run:
+                return -2  # like librtlsdr before streaming has started
+            self.run = False
+            return 0
+
+        def __getattr__(self, name):
+            return lambda *a: 0
+
+    lib = Lib()
+
+    class RtlSdr:
+        dev_p = 1
+        sample_rate = 0
+
+        @property
+        def center_freq(self):
+            return hw.freq
+
+        @center_freq.setter
+        def center_freq(self, value):
+            time.sleep(0.12)
+            hw.freq = value
+
+        def read_samples_async(self, callback, size):
+            time.sleep(0.08)  # USB transfers are being set up
+            hw.starts += 1
+            lib.run = True
+            while lib.run:
+                time.sleep(0.01)
+                callback(np.zeros(size, dtype=np.complex64))
+
+        def close(self):
+            hw.closed += 1
+
+    module = types.ModuleType("rtlsdr")
+    module.RtlSdr = RtlSdr
+    module.librtlsdr = lib
+    monkeypatch.setitem(sys.modules, "rtlsdr", module)
+    monkeypatch.setitem(sys.modules, "rtlsdr.librtlsdr", lib)
+    source = RtlSdrCaptureSource(IQRingBuffer(4, 512), state, Settings(source="sim", block_size=512))
+    return source, hw
+
+
+def test_retune_during_reconfigure_is_not_lost(monkeypatch):
+    import time
+
+    state = _state()
+    source, hw = _fake_librtlsdr(monkeypatch, state)
+    source.start()
+    try:
+        time.sleep(0.5)
+        for i, gap in enumerate((0.01, 0.06, 0.1, 0.15, 0.2)):
+            state.update(center_freq=200_000_000 + i * 10_000_000)
+            time.sleep(gap)
+            state.update(center_freq=205_000_000 + i * 10_000_000)
+            time.sleep(0.9)
+            assert hw.freq == state.snapshot().center_freq, f"gap {gap}"
+            assert source.healthy
+        assert hw.closed == 0, "a normal retune must not close the dongle"
+    finally:
+        source.stop()
+
+
+@pytest.mark.parametrize("ppm", [float("inf"), float("nan"), 1e9])
+def test_absurd_ppm_is_rejected(ppm):
+    state = _state()
+    with pytest.raises(ValueError):
+        state.update(ppm=ppm)
+    assert state.snapshot().ppm == 0
+    with pytest.raises(ValueError):
+        Settings(source="sim", ppm=ppm)
+
+
+def test_dsp_failure_does_not_stop_the_server():
+    import asyncio
+
+    async def scenario():
+        pipeline = SdrPipeline(Settings(source="sim"))
+        await pipeline.start()
+        try:
+            for cid in ("bad", "good"):
+                pipeline.register_client(cid)
+            _hub, bad = pipeline.subscribe_client_audio("bad")
+            _hub, good = pipeline.subscribe_client_audio("good")
+            rows = pipeline.waterfall.subscribe()
+            pipeline.get_session("bad").demod_bw = "broken"
+            await asyncio.wait_for(good.get(), 5)
+            assert bad.empty()
+            # A failure outside one listener's audio: the whole loop restarts.
+            real, pipeline.state._pan = pipeline.state._pan, None
+            pipeline.state._zoom = 2.0
+            await asyncio.sleep(0.3)
+            pipeline.state._pan = real
+            pipeline.get_session("bad").demod_bw = 15_000
+            for queue in (bad, good, rows):
+                while not queue.empty():
+                    queue.get_nowait()
+                await asyncio.wait_for(queue.get(), 5)
+            assert pipeline.running
+            pipeline._task.cancel()
+            await asyncio.sleep(0.05)
+            assert not pipeline.running
+        finally:
+            await pipeline.stop()
+
+    asyncio.run(scenario())
+
+
+def _blocks(iq, mode, bw):
+    state = dsp.DemodState()
+    return [
+        dsp.demodulate(iq[i : i + BLOCK], mode, sample_rate=FS, bandwidth_hz=bw, state=state)
+        for i in range(0, iq.size, BLOCK)
+    ]
+
+
+@pytest.mark.parametrize("native", BACKENDS)
+@pytest.mark.parametrize("mode", ["am", "usb"])
+def test_station_after_silence_is_not_clipped(monkeypatch, native, mode):
+    monkeypatch.setattr(dsp, "_USE_NATIVE", native)
+    n = np.arange(BLOCK * 30)
+    rng = np.random.default_rng(1)
+    noise = 0.002 * (rng.standard_normal(n.size) + 1j * rng.standard_normal(n.size))
+    signal = _tone(1000, n) if mode == "usb" else 1 + 0.5 * np.sin(2 * np.pi * 1000 * n / FS)
+    signal = 0.3 * signal * (n > BLOCK * 15.4)
+    pcm = np.concatenate(_blocks((signal + noise).astype(np.complex64), mode, 3000))
+    assert np.abs(pcm).max() <= 0.96
+    assert 0.15 < pcm[-20_000:].std() < 0.45
+
+
+@pytest.mark.parametrize("native", BACKENDS)
+def test_am_low_notes_are_clean(monkeypatch, native):
+    monkeypatch.setattr(dsp, "_USE_NATIVE", native)
+    n = np.arange(BLOCK * 60)
+    iq = (0.1 * (1 + 0.8 * np.sin(2 * np.pi * 60 * n / FS))).astype(np.complex64)
+    pcm = np.concatenate(_blocks(iq, "am", 5000))[24_000:]
+    power = np.abs(np.fft.rfft(pcm * np.blackman(pcm.size))) ** 2
+    k = int(round(60 * pcm.size / 48_000))
+    tone = power[k - 6 : k + 7].sum()
+    assert np.sqrt((power.sum() - tone) / tone) < 0.04

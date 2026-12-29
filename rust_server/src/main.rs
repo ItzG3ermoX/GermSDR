@@ -44,7 +44,11 @@ fn main() {
     let rate = state::env_int("SDR_RATE", 2_400_000).max(1) as u32;
     let freq = state::env_int("SDR_FREQ", 100_800_000);
     let gain = state::env_string("SDR_GAIN", "30");
-    let ppm = state::env_float("SDR_PPM", 0.0);
+    let mut ppm = state::env_float("SDR_PPM", 0.0);
+    if !(ppm.abs() <= state::PPM_LIMIT) {
+        eprintln!("[config] invalid SDR_PPM={ppm}, using 0");
+        ppm = 0.0;
+    }
     let mut fft_size = state::env_int("SDR_FFT", 32_768) as usize;
     if !state::VALID_FFT_SIZES.contains(&(fft_size as i64)) {
         eprintln!("[config] invalid SDR_FFT={fft_size}, using 32768");

@@ -26,7 +26,7 @@ use rustfft::{Fft, FftPlanner};
 
 /// Bump together with ABI_VERSION in backend/native.py when the meaning of the
 /// parameters/taps passed over the C ABI changes.
-pub const DSP_ABI_VERSION: u32 = 2;
+pub const DSP_ABI_VERSION: u32 = 3;
 
 #[no_mangle]
 pub extern "C" fn germsdr_dsp_abi_version() -> u32 {
@@ -800,6 +800,8 @@ enum Mode {
     Cw,
 }
 
+/// AM carrier-removal pole, same as AM_DC_POLE in backend/dsp.py.
+const AM_DC_POLE: f32 = 0.998;
 const WBFM_NOMINAL_IF_RATE: f32 = 300_000.0;
 /// CW BFO pitch: the carrier is shifted to +700 Hz in the USB passband so a
 /// zero-beaten station is heard as an audible tone instead of DC.
@@ -823,8 +825,8 @@ pub struct DemodChain {
     dc_z: f32,
     dc_init: bool,
     deemph_prev: f32,
-    agc_level: f32,
-    agc_gain: f32,
+    agc_level: f64,
+    agc_gain: f64,
     fm_level: f32,
     mute_ramp: i32,
     squelch_open: bool,
@@ -949,28 +951,58 @@ impl DemodChain {
         }
     }
 
+    /// AGC in ~1 ms steps: fast attack, slow release, never clips. Mirrors
+    /// `_agc` in backend/dsp.py, which explains the reasoning.
     fn apply_agc(&mut self, audio: &[f32]) -> Vec<f32> {
-        if audio.is_empty() {
-            return Vec::new();
+        const STEP: usize = 48;
+        const TARGET: f64 = 0.4;
+        const PEAK: f64 = 0.95;
+        const ATTACK_S: f64 = 0.010;
+        const RELEASE_S: f64 = 0.300;
+        let rate = self.audio_rate as f64;
+        let mut level = self.agc_level;
+        let gains: Vec<f64> = audio
+            .chunks(STEP)
+            .map(|c| {
+                let n = c.len() as f64;
+                let rms = (c.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / n).sqrt();
+                let peak = c.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64;
+                let tau = if rms > level { ATTACK_S } else { RELEASE_S };
+                level += (rms - level) * -(-n / (tau * rate)).exp_m1();
+                (TARGET / level.max(1e-6)).min(PEAK / peak.max(1e-9))
+            })
+            .collect();
+        self.agc_level = level;
+        let mut out = Vec::with_capacity(audio.len());
+        let mut previous = self.agc_gain;
+        for (i, c) in audio.chunks(STEP).enumerate() {
+            let gain = gains[i];
+            let left = gain.min(previous);
+            let right = gain.min(*gains.get(i + 1).unwrap_or(&gain));
+            for (j, &x) in c.iter().enumerate() {
+                let g = left + (right - left) * (j as f64 / c.len() as f64);
+                out.push((x as f64 * g) as f32);
+            }
+            previous = gain;
         }
-        let n = audio.len();
-        let sum_sq: f64 = audio.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let rms = (sum_sq / n as f64).sqrt() + 1e-9;
-        self.agc_level = 0.8 * self.agc_level + 0.2 * (rms as f32);
-        let target_gain = 0.3 / self.agc_level.max(1e-6);
-        let start = self.agc_gain;
-        self.agc_gain = target_gain;
-        let mut out = Vec::with_capacity(n);
-        if n == 1 {
-            out.push((audio[0] * start).clamp(-1.0, 1.0));
-        } else {
-            let denom = (n - 1) as f32;
-            for (i, &x) in audio.iter().enumerate() {
-                let g = start + (target_gain - start) * (i as f32 / denom);
-                out.push((x * g).clamp(-1.0, 1.0));
+        self.agc_gain = previous;
+        out
+    }
+
+    /// Continuous DC blocker: y[n] = x[n] - x[n-1] + r*y[n-1].
+    fn dc_block(&mut self, samples: &mut [f32], r: f32) {
+        if !self.dc_init {
+            if let Some(&first) = samples.first() {
+                self.dc_z = -first;
+                self.dc_init = true;
             }
         }
-        out
+        for v in samples {
+            let x = *v;
+            let y = x + self.dc_z;
+            self.dc_z = -x + r * y;
+            *v = y;
+        }
     }
 
     fn apply_fm_gain(&mut self, audio: &[f32]) -> Vec<f32> {
@@ -1066,20 +1098,9 @@ impl DemodChain {
         }
         self.fm_last = prev;
 
-        // DC blocker: y[n] = x[n] - x[n-1] + r*y[n-1] (transposed DF-II state).
-        if !self.dc_init {
-            self.dc_z = -audio_raw[0];
-            self.dc_init = true;
-        }
-        let r = 0.9995f32;
-        let mut audio_dc = Vec::with_capacity(audio_raw.len());
-        for x in audio_raw {
-            let y = x + self.dc_z;
-            self.dc_z = -x + r * y;
-            audio_dc.push(y);
-        }
+        self.dc_block(&mut audio_raw, 0.9995);
 
-        let mut audio_filt = self.apply_audio_fir(&audio_dc);
+        let mut audio_filt = self.apply_audio_fir(&audio_raw);
 
         // 50 us de-emphasis at the IF rate.
         let dt = 1.0 / if_rate as f64;
@@ -1111,11 +1132,8 @@ impl DemodChain {
             .iter()
             .map(|c| (c.re * c.re + c.im * c.im).sqrt())
             .collect();
-        let mean = env.iter().map(|&v| v as f64).sum::<f64>() / env.len() as f64;
-        let mean_f = mean as f32;
-        for v in env.iter_mut() {
-            *v -= mean_f;
-        }
+        // Continuous carrier removal; a per-block mean distorts low notes.
+        self.dc_block(&mut env, AM_DC_POLE);
         let audio_dec = self.resample(&env);
         let audio_filt = self.apply_audio_fir(&audio_dec);
         self.apply_agc(&audio_filt)

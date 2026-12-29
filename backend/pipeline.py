@@ -136,6 +136,7 @@ class SdrPipeline:
         self._running = False
         self._seq = 0
         self._last_waterfall_at = 0.0
+        self._last_dsp_error_at = float("-inf")
         # Signal strength tracking for status / squelch
         self._signal_strength_db: float = -160.0
         self._squelch_open: bool = True
@@ -223,6 +224,12 @@ class SdrPipeline:
                 session.squelch_open = True
 
     @property
+    def running(self) -> bool:
+        """True while samples arrive AND the DSP task is alive."""
+        pump_alive = self._task is not None and not self._task.done()
+        return self._running and pump_alive and self.source.healthy
+
+    @property
     def signal_strength_db(self) -> float:
         return self._signal_strength_db
 
@@ -258,7 +265,7 @@ class SdrPipeline:
         return {
             "instance_id": self.instance_id,
             "source": self.source.name,
-            "running": self._running and self.source.healthy,
+            "running": self.running,
             "ring_depth": self.ring.depth,
             "dropped_blocks": self.ring.dropped_blocks,
             "waterfall_clients": self.waterfall.client_count,
@@ -310,7 +317,24 @@ class SdrPipeline:
                 await asyncio.sleep(delay)
             self.waterfall.publish(payload)
 
+    def _log_dsp_error(self, what: str) -> None:
+        """Log the current exception, at most once per 5 s (blocks repeat it)."""
+        now = time.monotonic()
+        if now - self._last_dsp_error_at >= 5.0:
+            self._last_dsp_error_at = now
+            LOGGER.exception("%s failed; restarting it", what)
+
     async def _pump(self) -> None:
+        """Keep the DSP loop alive: one failure must not silence the server."""
+        while self._running:
+            try:
+                await self._pump_blocks()
+            except Exception:
+                self._log_dsp_error("DSP processing")
+                self.demod_state = DemodState()
+                await asyncio.sleep(0.1)
+
+    async def _pump_blocks(self) -> None:
         # Target waterfall ROW rate (rows/sec). We hold this CONSTANT regardless of
         # the hardware sample rate. One capture block spans block_size/rate seconds;
         # at 2.4 MHz that's ~27 ms (fine), but a hardware-rate auto-switch down to
@@ -395,17 +419,23 @@ class SdrPipeline:
 
                 for cid, hub in client_audio:
                     session = self.get_session(cid)
-                    pcm = await asyncio.to_thread(
-                        demodulate,
-                        iq,
-                        session.mode,
-                        sample_rate=config.sample_rate,
-                        audio_rate=self.settings.audio_rate,
-                        freq_offset_hz=session.offset_hz,
-                        bandwidth_hz=session.demod_bw,
-                        squelch_threshold=session.squelch,
-                        state=session.demod_state,
-                    )
+                    try:
+                        pcm = await asyncio.to_thread(
+                            demodulate,
+                            iq,
+                            session.mode,
+                            sample_rate=config.sample_rate,
+                            audio_rate=self.settings.audio_rate,
+                            freq_offset_hz=session.offset_hz,
+                            bandwidth_hz=session.demod_bw,
+                            squelch_threshold=session.squelch,
+                            state=session.demod_state,
+                        )
+                    except Exception:
+                        # Only this listener is affected; start it afresh.
+                        self._log_dsp_error("Demodulation for one listener")
+                        session.demod_state = DemodState()
+                        continue
                     hub.publish(np.asarray(pcm, dtype="<f4").tobytes(order="C"))
                     session.signal_strength_db = session.demod_state.last_signal_power_db
                     session.squelch_open = session.demod_state.squelch_open

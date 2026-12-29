@@ -215,39 +215,59 @@ interface TuneResponse {
 let tuneCount = 0;
 let tunesInFlight = 0;
 
-// Apply the controls. Pass a frequency (Hz) only when it should change: moving a
-// slider must not retune the receiver.
-async function tune(freq?: number): Promise<void> {
-  tuneCount += 1;
-  tunesInFlight += 1;
-  try {
-    await sendTune(freq);
-  } finally {
-    tunesInFlight -= 1;
-  }
+interface TuneChanges {
+  freq?: number;
+  mode?: string;
+  gain?: string;
+  fft_size?: number;
+  demod_bw?: number;
+  squelch?: number;
+  ppm?: number;
+  rtl_agc?: boolean;
+  bias_tee?: boolean;
+  direct_sampling?: number;
 }
 
-async function sendTune(freq?: number): Promise<void> {
-  const oldTunedFreq = tunedFreq;
-  const snapped = freq === undefined ? undefined : snapFreq(freq);
-  const zoom = renderer?.zoom ?? 1;
-  const payload = {
-    freq: snapped,
+function bandwidthHz(): number {
+  return Math.round(Number(ui.bwSlider.value) * 1000);
+}
+
+// Everything the controls show; only for restoring a restarted server.
+function allControls(): TuneChanges {
+  return {
+    freq: Math.round(tunedFreq),
     mode: selectedMode(ui.modeSegments),
     gain: gainValue(ui.gainSlider),
     fft_size: Number(ui.fftSelect.value),
-    demod_bw: Number(ui.bwSlider.value) * 1000,
+    demod_bw: bandwidthHz(),
     squelch: Number(ui.squelchSlider.value),
     ppm: Number(ui.ppmSlider.value),
     rtl_agc: ui.rtlAgcCheck.checked,
     bias_tee: ui.biasTeeCheck.checked,
     direct_sampling: Number(ui.directSamplingSelect.value),
   };
+}
 
-  // Optimistic update: move the marker and show the snapped value immediately.
-  if (snapped !== undefined) {
+// Send ONLY what the user just changed. The tuner is shared: sending every
+// control would put back this page's outdated gain, PPM or Bias-T over a change
+// another listener made a moment ago.
+async function tune(changes: TuneChanges): Promise<void> {
+  tuneCount += 1;
+  tunesInFlight += 1;
+  try {
+    await sendTune(changes);
+  } finally {
+    tunesInFlight -= 1;
+  }
+}
+
+async function sendTune(changes: TuneChanges): Promise<void> {
+  const oldTunedFreq = tunedFreq;
+  const zoom = renderer?.zoom ?? 1;
+  // Optimistic update: move the marker and show the value immediately.
+  if (changes.freq !== undefined) {
     editingFrequency = false;
-    tunedFreq = snapped;
+    tunedFreq = changes.freq;
     showFrequency();
   }
 
@@ -256,7 +276,7 @@ async function sendTune(freq?: number): Promise<void> {
     response = await fetch(clientApi('/api/tune'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(changes),
     });
   } catch (error) {
     // Network failure: roll back the optimistic input/marker like a rejected
@@ -320,8 +340,8 @@ async function sendTune(freq?: number): Promise<void> {
 
 // Fire-and-forget tune used by sliders/checkboxes: surfaces failures in the
 // status label instead of leaving an unhandled promise rejection.
-function safeTune(freq?: number): void {
-  void tune(freq).catch((error: unknown) => {
+function safeTune(changes: TuneChanges): void {
+  void tune(changes).catch((error: unknown) => {
     ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
   });
 }
@@ -404,7 +424,7 @@ async function refreshStatus(): Promise<void> {
     // the user's settings: send them back instead of adopting the defaults.
     restoring = true;
     try {
-      await tune(tunedFreq);
+      await tune(allControls());
       serverInstance = status.instance_id;
     } catch {
       // Not ready yet: try again on the next poll.
@@ -762,7 +782,7 @@ function commitFrequency(): void {
     ui.frequencyInput.reportValidity();
     return;
   }
-  safeTune(hz);
+  safeTune({ freq: snapFreq(hz) });
 }
 
 function cancelFrequencyEdit(): void {
@@ -1003,7 +1023,7 @@ window.addEventListener('pointerup', (event) => {
   // slice, so canvasXToFreq maps the click linearly across it. tune() sends
   // this to the backend, which moves the listening point there (and only
   // recentres the hardware if it falls outside the captured band).
-  safeTune(freq);
+  safeTune({ freq });
 });
 
 window.addEventListener('pointercancel', (event) => {
@@ -1085,7 +1105,7 @@ ui.modeSegments.addEventListener('click', (event) => {
   updateBwSliderPresets(newMode);
   ui.bwSlider.value = String(preset.default);
   updateBwReadout();
-  void tune().catch((error: unknown) => {
+  void tune({ mode: newMode, demod_bw: bandwidthHz() }).catch((error: unknown) => {
     // Revert the button highlight and bandwidth slider so the UI doesn't lie
     // about what the server is actually using.
     setMode(ui.modeSegments, oldMode);
@@ -1109,35 +1129,36 @@ document.querySelectorAll<HTMLButtonElement>('[data-tune-freq]').forEach((button
       ui.bwSlider.value = String(preset.default);
       updateBwReadout();
     }
-    safeTune(freq);
+    safeTune(mode ? { freq: snapFreq(freq), mode, demod_bw: bandwidthHz() } : { freq: snapFreq(freq) });
   });
 });
 
 ui.gainSlider.addEventListener('input', updateRangeOutputs);
-ui.gainSlider.addEventListener('change', () => safeTune());
+ui.gainSlider.addEventListener('change', () => safeTune({ gain: gainValue(ui.gainSlider) }));
 
 // Bandwidth slider
 ui.bwSlider.addEventListener('input', updateBwReadout);
-ui.bwSlider.addEventListener('change', () => safeTune());
+ui.bwSlider.addEventListener('change', () => safeTune({ demod_bw: bandwidthHz() }));
 
 // Squelch slider
 ui.squelchSlider.addEventListener('input', () => {
   const v = Number(ui.squelchSlider.value);
   ui.squelchOutput.textContent = v <= -150 ? 'off' : `${v.toFixed(0)} dBFS`;
 });
-ui.squelchSlider.addEventListener('change', () => safeTune());
+ui.squelchSlider.addEventListener('change', () => safeTune({ squelch: Number(ui.squelchSlider.value) }));
 
 // PPM slider
 ui.ppmSlider.addEventListener('input', () => {
   const v = Number(ui.ppmSlider.value);
   ui.ppmOutput.textContent = v === 0 ? '0' : `${v > 0 ? '+' : ''}${v}`;
 });
-ui.ppmSlider.addEventListener('change', () => safeTune());
+ui.ppmSlider.addEventListener('change', () => safeTune({ ppm: Number(ui.ppmSlider.value) }));
 
 // RTL AGC / Bias-T / Direct sampling
-ui.rtlAgcCheck.addEventListener('change', () => safeTune());
-ui.biasTeeCheck.addEventListener('change', () => safeTune());
-ui.directSamplingSelect.addEventListener('change', () => safeTune());
+ui.rtlAgcCheck.addEventListener('change', () => safeTune({ rtl_agc: ui.rtlAgcCheck.checked }));
+ui.biasTeeCheck.addEventListener('change', () => safeTune({ bias_tee: ui.biasTeeCheck.checked }));
+ui.directSamplingSelect.addEventListener('change', () =>
+  safeTune({ direct_sampling: Number(ui.directSamplingSelect.value) }));
 
 // Dragging the zoom slider drives the SAME zoom as the mouse wheel. setZoom
 // applies it, sends the view to the backend and (via onZoomChange) updates the
@@ -1154,7 +1175,7 @@ function detectDevice(): void {
   if (/Mobi|Android/i.test(navigator.userAgent)) ui.fftSelect.value = '8192';
 }
 detectDevice();
-ui.fftSelect.addEventListener('change', () => safeTune());
+ui.fftSelect.addEventListener('change', () => safeTune({ fft_size: Number(ui.fftSelect.value) }));
 ui.paletteSelect.addEventListener('change', () => renderer?.setColorMap(selectedPalette(ui.paletteSelect)));
 ui.floorSlider.addEventListener('input', updateRangeOutputs);
 ui.ceilingSlider.addEventListener('input', updateRangeOutputs);
@@ -1251,7 +1272,7 @@ window.addEventListener('keydown', (event) => {
       // Nudge frequency up by the snap step (or 1 kHz if no snap)
       event.preventDefault();
       const step = nudgeStepHz();
-      safeTune(Math.min(FREQ_MAX_HZ, Math.round(tunedFreq + step)));
+      safeTune({ freq: snapFreq(Math.min(FREQ_MAX_HZ, tunedFreq + step)) });
       break;
     }
     case 'ArrowDown':
@@ -1259,7 +1280,7 @@ window.addEventListener('keydown', (event) => {
       // Nudge frequency down by the snap step
       event.preventDefault();
       const step = nudgeStepHz();
-      safeTune(Math.max(FREQ_MIN_HZ, Math.round(tunedFreq - step)));
+      safeTune({ freq: snapFreq(Math.max(FREQ_MIN_HZ, tunedFreq - step)) });
       break;
     }
     case 'Enter':

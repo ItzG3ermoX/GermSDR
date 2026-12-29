@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .state import validate_ppm
+
 
 def _env_int(name: str, default: int) -> int:
     value = os.getenv(name)
@@ -62,6 +64,7 @@ class Settings:
             raise ValueError(
                 "fft_size must be one of: 2048, 4096, 8192, 16384, 32768"
             )
+        validate_ppm(self.ppm)
         if self.audio_rate != 48_000:
             raise ValueError("audio_rate must be 48000 Hz")
         if not 1 <= self.port <= 65_535:

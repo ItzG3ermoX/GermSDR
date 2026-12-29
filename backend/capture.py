@@ -234,6 +234,9 @@ class RtlSdrCaptureSource:
         self._lib = None
         # Correction currently programmed into the open device handle.
         self._applied_ppm: int = 0
+        # Exactly the config last sent to the hardware. Comparing against this,
+        # not a fresh snapshot, catches a retune made while configuring.
+        self._configured = state.snapshot()
         self._retry_delay: float = 1.0
         self._recovery_mode: bool = False
         self._healthy: bool = False
@@ -495,6 +498,27 @@ class RtlSdrCaptureSource:
         self._apply_rtl_agc(config)
         self._apply_bias_tee(config)
         self._apply_direct_sampling(config)
+        self._configured = config
+
+    def _stop_reader(self, reader: threading.Thread, timeout: float = 3.0) -> bool:
+        """Stop the async read; True once the reader thread has ended.
+
+        librtlsdr refuses to cancel a read that has not started streaming yet
+        and pyrtlsdr's cancel_read_async() then closes the device, so call the
+        library directly and repeat until the thread is gone.
+        """
+        deadline = time.monotonic() + timeout
+        while reader.is_alive() and time.monotonic() < deadline:
+            if self._lib is not None:
+                self._sdr.read_async_canceling = True
+                self._lib.rtlsdr_cancel_async(self._sdr.dev_p)
+            else:
+                try:
+                    self._sdr.cancel_read_async()
+                except Exception as exc:
+                    LOGGER.warning("cancel_read_async: %s", exc)
+            reader.join(timeout=0.05)
+        return not reader.is_alive()
 
     def _on_samples(self, samples, context=None) -> None:
         """librtlsdr async callback: push one IQ block into the ring.
@@ -559,7 +583,7 @@ class RtlSdrCaptureSource:
             return
 
         self._healthy = True
-        last_config = self._state.snapshot()
+        last_config = self._configured
 
         # Async streaming read: librtlsdr continuously fills its USB transfer
         # buffers and calls _on_samples for every block, so the delivered IQ
@@ -613,29 +637,14 @@ class RtlSdrCaptureSource:
                     config = self._state.snapshot()
                     if _hw_changed(config):
                         LOGGER.info("RTL-SDR hardware config changed; reconfiguring")
-                        try:
-                            self._sdr.cancel_read_async()
-                        except Exception as exc:
-                            LOGGER.warning("cancel_read_async: %s", exc)
-                        reader.join(timeout=2.0)
-                        restart = True
+                        restart = self._stop_reader(reader)
                         break
 
                 if self._stop.is_set():
-                    try:
-                        self._sdr.cancel_read_async()
-                    except Exception:
-                        pass
-                    reader.join(timeout=2.0)
+                    self._stop_reader(reader)
                     break
 
                 if restart:
-                    if reader.is_alive():
-                        try:
-                            self._sdr.cancel_read_async()
-                        except Exception:
-                            pass
-                        reader.join(timeout=2.0)
                     try:
                         self._configure()
                         self._refresh_device_info()
@@ -648,7 +657,7 @@ class RtlSdrCaptureSource:
                             pass
                         self._sdr = None
                     else:
-                        last_config = self._state.snapshot()
+                        last_config = self._configured
                         self._ring.clear()
                         self._stop.wait(0.02)
                         continue
@@ -675,7 +684,7 @@ class RtlSdrCaptureSource:
                 while not self._stop.is_set():
                     if self._try_reinit():
                         self._healthy = True
-                        last_config = self._state.snapshot()
+                        last_config = self._configured
                         self._ring.clear()
                         reopened = True
                         break

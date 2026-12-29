@@ -14,6 +14,7 @@ pub const TUNE_MIN_HZ: i64 = 500_000;
 pub const TUNE_MAX_HZ: i64 = 1_750_000_000;
 pub const VALID_FFT_SIZES: [i64; 5] = [2048, 4096, 8192, 16384, 32768];
 pub const AUDIO_RATE: u32 = 48_000;
+pub const PPM_LIMIT: f64 = 1000.0;
 
 /// A browser that lost its sockets keeps its listening settings this long.
 const SESSION_GRACE: Duration = Duration::from_secs(600);
@@ -473,6 +474,9 @@ impl Shared {
             None => cur.direct_sampling,
         };
         let next_ppm = req.ppm.unwrap_or(cur.ppm);
+        if next_ppm.abs() > PPM_LIMIT {
+            return Err(format!("ppm must be between -{PPM_LIMIT} and {PPM_LIMIT}"));
+        }
 
         let mut recentered = false;
         let mut new_offset = base_offset;

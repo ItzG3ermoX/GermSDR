@@ -117,6 +117,20 @@ async def main() -> None:
             await tune(ppm=0)
             report("ppm back to 0", corr() == 0, f"dongle says {corr()}")
 
+            wrong = []
+            for i, gap in enumerate((0.03, 0.06, 0.1, 0.15, 0.2, 0.3)):
+                for freq in (120_000_000 + i * 10_000_000, 125_000_000 + i * 10_000_000):
+                    r = await http.post("/api/tune?cid=test", json={"freq": freq})
+                    r.raise_for_status()
+                    await asyncio.sleep(gap)
+                await asyncio.sleep(1.5)
+                sdr = pipe.source._sdr
+                actual = lib.rtlsdr_get_center_freq(sdr.dev_p) if sdr else 0
+                if actual != freq:
+                    wrong.append(f"{actual / 1e6:.3f} instead of {freq / 1e6:.3f} MHz")
+            report("fast double retune", not wrong, "; ".join(wrong) or "6 of 6 correct")
+            await streaming("streaming after fast retunes")
+
             for mode in ("am", "usb", "lsb", "cw"):
                 await tune(mode=mode)
                 await streaming(f"mode {mode.upper()}")

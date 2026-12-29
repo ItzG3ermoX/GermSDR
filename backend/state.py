@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 from threading import RLock
 
@@ -43,6 +44,22 @@ BANDWIDTH_PRESETS: dict[str, dict[str, int]] = {
 # or -160 to disable.
 SQUELCH_MIN_DB = -160.0
 SQUELCH_MAX_DB = -20.0
+
+
+# Real crystals are within +/-150 ppm; anything far beyond is a typo or abuse.
+PPM_LIMIT = 1_000.0
+
+
+def validate_ppm(ppm: float) -> float:
+    if not (math.isfinite(ppm) and abs(ppm) <= PPM_LIMIT):
+        raise ValueError(f"ppm must be between -{PPM_LIMIT:.0f} and {PPM_LIMIT:.0f}")
+    return float(ppm)
+
+
+def validate_squelch(squelch: float) -> float:
+    if not math.isfinite(squelch):
+        raise ValueError("squelch must be a finite number in dBFS")
+    return float(squelch)
 
 
 def default_bandwidth(mode: str) -> int:
@@ -303,6 +320,7 @@ class RadioState:
         with self._lock:
             if center_freq is not None:
                 self._validate_center_freq(center_freq)
+            next_ppm = None if ppm is None else validate_ppm(ppm)
             next_mode = (mode or self._config.mode).lower()
             if next_mode not in VALID_MODES:
                 allowed = ", ".join(sorted(VALID_MODES))
@@ -342,7 +360,7 @@ class RadioState:
             next_bw = max(preset["min"], min(preset["max"], int(next_bw)))
 
             # Squelch threshold: -160 = off, -100...-20 = active range
-            next_squelch = self._config.squelch if squelch is None else float(squelch)
+            next_squelch = self._config.squelch if squelch is None else validate_squelch(squelch)
 
             # RTL-SDR advanced controls
             next_rtl_agc = self._config.rtl_agc if rtl_agc is None else bool(rtl_agc)
@@ -363,7 +381,7 @@ class RadioState:
                 sample_rate=self._config.sample_rate,
                 gain=next_gain,
                 mode=next_mode,
-                ppm=self._config.ppm if ppm is None else ppm,
+                ppm=self._config.ppm if next_ppm is None else next_ppm,
                 fft_size=next_fft,
                 demod_bw=next_bw,
                 squelch=next_squelch,
