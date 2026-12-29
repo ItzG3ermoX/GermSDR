@@ -232,6 +232,8 @@ class RtlSdrCaptureSource:
         self._thread: threading.Thread | None = None
         self._sdr = None
         self._lib = None
+        # Correction currently programmed into the open device handle.
+        self._applied_ppm: int = 0
         self._retry_delay: float = 1.0
         self._recovery_mode: bool = False
         self._healthy: bool = False
@@ -281,6 +283,7 @@ class RtlSdrCaptureSource:
                     pass
                 self._sdr = None
             self._sdr = RtlSdr()
+            self._applied_ppm = 0  # fresh handle: librtlsdr starts at 0
             if not self._sdr.dev_p:
                 self._sdr.close()
                 self._sdr = None
@@ -300,6 +303,25 @@ class RtlSdrCaptureSource:
             LOGGER.warning("SDR re-init failed: %s, retrying...", exc)
             self._retry_delay = min(self._retry_delay * _RETRY_BACKOFF, _MAX_RETRY_DELAY)
             return False
+
+    def _apply_ppm(self, config) -> None:
+        """Program the frequency correction, only when it really changed.
+
+        librtlsdr returns -2 when asked to set the value it already has, and
+        pyrtlsdr's ``freq_correction`` setter reacts to any error by CLOSING the
+        device. So skip unchanged values and call librtlsdr directly.
+        """
+        ppm = int(round(config.ppm))
+        if ppm == self._applied_ppm:
+            return
+        if self._lib is None:
+            self._sdr.freq_correction = ppm
+        else:
+            r = self._lib.rtlsdr_set_freq_correction(self._sdr.dev_p, ppm)
+            if r not in (0, -2):
+                LOGGER.warning("Frequency correction to %d ppm returned %d", ppm, r)
+                return
+        self._applied_ppm = ppm
 
     def _apply_gain(self, config) -> None:
         """Apply gain settings - skip if auto-gain fails (V4 driver quirk)."""
@@ -458,6 +480,7 @@ class RtlSdrCaptureSource:
         config = self._state.snapshot()
 
         self._sdr.sample_rate = config.sample_rate
+        self._apply_ppm(config)
         self._sdr.center_freq = config.center_freq
 
         # Explicit tuner IF bandwidth: MUST come AFTER center_freq because
@@ -467,13 +490,6 @@ class RtlSdrCaptureSource:
         # that swamps the 8-bit ADC with RF noise, making the channelized
         # audio sound grainy.
         self._apply_tuner_bandwidth(config.sample_rate)
-
-        # V4 driver rejects ppm != 0 - ignore errors
-        try:
-            if config.ppm != 0:
-                self._sdr.freq_correction = int(config.ppm)
-        except Exception as exc:
-            LOGGER.warning("Frequency correction: %s", exc)
 
         self._apply_gain(config)
         self._apply_rtl_agc(config)
@@ -503,6 +519,7 @@ class RtlSdrCaptureSource:
         while not self._stop.is_set():
             try:
                 self._sdr = RtlSdr()
+                self._applied_ppm = 0  # fresh handle: librtlsdr starts at 0
                 # Get the lib handle to check for missing symbols
                 try:
                     import rtlsdr.librtlsdr as librtlsdr
@@ -705,14 +722,6 @@ def build_capture_source(
         # Auto mode must remain usable when a driver is installed but no usable
         # dongle is attached (or it is already claimed by another process).
         LOGGER.warning("RTL-SDR unavailable (%s); using simulated SDR source", exc)
-        return SimulatedCaptureSource(ring, state, settings)
-
-    try:
-        if RtlSdr.get_device_count() < 1:
-            LOGGER.warning("No RTL-SDR device found; using simulated SDR source")
-            return SimulatedCaptureSource(ring, state, settings)
-    except (OSError, RuntimeError) as exc:
-        LOGGER.warning("RTL-SDR discovery failed (%s); using simulated SDR source", exc)
         return SimulatedCaptureSource(ring, state, settings)
 
     return RtlSdrCaptureSource(ring, state, settings)

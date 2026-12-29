@@ -4,7 +4,7 @@ from fractions import Fraction
 from functools import lru_cache
 
 import numpy as np
-from scipy.signal import firwin, lfilter, lfilter_zi, resample_poly
+from scipy.signal import firwin, lfilter, lfilter_zi, resample_poly, upfirdn
 from math import gcd
 
 from . import native as _native
@@ -39,6 +39,8 @@ class DemodState:
     __slots__ = (
         # Waterfall zoom accumulator (hi-res zoom buffer)
         "_zoom_accum", "_zoom_accum_key", "_zoom_last_bins",
+        # Phase-continuous zoom down-converter (mixer phase + resampler history)
+        "_zoom_phase", "_zoom_hist", "_zoom_hist_start", "_zoom_next_out",
         # FM discriminator continuity
         "_fm_last",
         # Per-filter lfilter state (keyed by taps id)
@@ -47,6 +49,8 @@ class DemodState:
         "_channel_state", "_channel_phase",
         # Pre-demodulation complex lowpass state
         "_pre_demod_state",
+        # SSB/CW passband-centre oscillator phase
+        "_ssb_phase",
         # AGC envelope & gain
         "_agc_level", "_agc_gain",
         # FM de-emphasis one-pole state
@@ -100,6 +104,8 @@ class DemodState:
         self._zoom_accum: np.ndarray = np.empty(0, dtype=np.complex64)
         self._zoom_accum_key: tuple[int, ...] | None = None
         self._zoom_last_bins: np.ndarray | None = None
+        self._reset_zoom_ddc()
+        self._ssb_phase: float = 0.0
         # FM discriminator
         self._fm_last: complex = 0j
         # Filter histories (keyed by filter tap bytes — see _taps_key)
@@ -131,6 +137,13 @@ class DemodState:
         # Rate/offset tracking
         self._last_demod_rate: int | None = None
         self._last_tune_offset: float = 0.0
+
+    def _reset_zoom_ddc(self) -> None:
+        """Restart the zoom mixer/resampler (view or capture rate changed)."""
+        self._zoom_phase: float = 0.0
+        self._zoom_hist: np.ndarray = np.empty(0, dtype=np.complex64)
+        self._zoom_hist_start: int = 0
+        self._zoom_next_out: int = 0
 
     # --- Convenience property accessors for module-level API compat ---
 
@@ -232,11 +245,6 @@ def compute_waterfall_zoom(
     freq_shift = offset * sample_rate
     slice_center = float(center_freq) + freq_shift
 
-    # Mix the slice down to baseband: multiply by exp(-j*2*pi*freq_shift/fs*n).
-    n = np.arange(samples.size, dtype=np.float64)
-    mixer = np.exp(-2j * np.pi * (freq_shift / sample_rate) * n).astype(np.complex64)
-    shifted = (samples * mixer).astype(np.complex64)
-
     # FRACTIONAL decimation so the slice width is EXACTLY sample_rate/zoom -- this
     # is what makes the on-screen frequency scale match the zoom the user picked.
     # A rounded integer decim (the old approach) made the displayed span disagree
@@ -245,8 +253,24 @@ def compute_waterfall_zoom(
     # resample_poly(up, down) resamples by up/down; choosing up/down ~= 1/zoom
     # with a small denominator keeps the polyphase filter cheap and steep.
     up, down = _zoom_ratio(zoom)
-    narrowed = resample_poly(shifted, up, down).astype(np.complex64)
     slice_rate = sample_rate * up / down
+
+    # Key includes the hardware rate so a hw-rate change (and the new band it
+    # implies) always flushes the accumulator -- never mix samples from two
+    # different captured bands. The mixer/resampler state follows the same key.
+    accum_key = (int(sample_rate), up, down, int(round(slice_center)))
+    if accum_key != state._zoom_accum_key:
+        state._reset_zoom_ddc()
+
+    # Mix the slice down to baseband. The phase runs on across blocks: the
+    # accumulator below FFTs many blocks at once, and restarting the mixer at
+    # every block put a phase jump at each seam, smearing narrow carriers.
+    w = -2.0 * np.pi * (freq_shift / sample_rate)
+    n = np.arange(samples.size, dtype=np.float64)
+    mixer = np.exp(1j * (state._zoom_phase + w * n)).astype(np.complex64)
+    state._zoom_phase = float((state._zoom_phase + w * samples.size) % (2.0 * np.pi))
+    shifted = (samples * mixer).astype(np.complex64)
+    narrowed = _resample_zoom_stateful(shifted, up, down, state)
 
     # --- High-resolution zoom via a sliding accumulator -------------------
     # One decimated block only yields ~block/zoom samples, so the FFT shrinks as
@@ -265,10 +289,6 @@ def compute_waterfall_zoom(
     # though the visible span hasn't changed.
     perceived_zoom = float(_BASE_RATE) / float(slice_rate) if slice_rate > 0 else zoom
     target_nfft = _zoom_target_nfft(perceived_zoom, fft_size)
-    # Key includes the hardware rate so a hw-rate auto-switch (and the new band
-    # it implies) always flushes the accumulator -- never mix samples from two
-    # different captured bands.
-    accum_key = (int(sample_rate), up, down, int(round(slice_center)))
     bins = _accumulate_and_transform(narrowed, target_nfft, fft_size, accum_key, window, state=state)
     # Compensate PSD per-bin level for the narrower resolution bandwidth: as
     # zoom increases, bin width shrinks by ~zoom so the noise floor per bin
@@ -279,6 +299,35 @@ def compute_waterfall_zoom(
     if zoom_db:
         bins = (bins + np.float32(zoom_db)).astype(np.float32)
     return bins, slice_center, float(slice_rate)
+
+
+def _resample_zoom_stateful(
+    data: np.ndarray, up: int, down: int, state: DemodState
+) -> np.ndarray:
+    """Polyphase up/down resampler that is continuous across capture blocks.
+
+    Output sample m sits at input time m*down/up of the whole stream, so block
+    lengths that are not a multiple of ``down`` cause no timing jump or
+    zero-padded edge at the block seams (scipy's resample_poly did both).
+    """
+    if up == down:
+        return data
+    taps = _resample_taps(up, down)
+    buf = np.concatenate((state._zoom_hist, data))
+    start = state._zoom_hist_start  # absolute index of buf[0]; multiple of down
+    end = start + buf.size
+    base = start // down * up  # absolute output index of upfirdn output 0
+    stop_out = -(-end * up // down)  # ceil: outputs whose newest input < end
+    out = upfirdn(taps, buf, up, down)[state._zoom_next_out - base : stop_out - base]
+    state._zoom_next_out = stop_out
+    # Keep enough history for the next output's FIR span, aligned to ``down``.
+    keep = max(0, (end - taps.size // up - down - 1) // down * down)
+    if keep > start:
+        buf = buf[keep - start :]
+        start = keep
+    state._zoom_hist = buf.copy()
+    state._zoom_hist_start = start
+    return out.astype(np.complex64)
 
 
 def _zoom_ratio(zoom: float) -> tuple[int, int]:
@@ -618,7 +667,7 @@ def _lfilter_stateful(taps: np.ndarray, data: np.ndarray, state: DemodState = _d
 
 
 @lru_cache(maxsize=32)
-def _lowpass(sample_rate: int, cutoff_hz: int, taps: int = 127) -> np.ndarray:
+def _lowpass(sample_rate: int, cutoff_hz: float, taps: int = 127) -> np.ndarray:
     nyquist = sample_rate / 2.0
     normalized = min(0.99, cutoff_hz / nyquist)
     return firwin(taps, normalized, window="hamming").astype(np.float32)
@@ -774,7 +823,7 @@ def demodulate_wbfm(
     # capture effect locks onto whatever carrier is strongest (so clicking a few
     # kHz over still demods the old station). Decimating to a ~200 kHz IF first
     # isolates the wanted channel.
-    iq_if, if_rate = _channelize(iq_c, sample_rate, WBFM_IF_RATE)
+    iq_if, if_rate = _channelize(iq_c, sample_rate, WBFM_IF_RATE, state=state)
 
     # --- Pre-demodulation complex lowpass filter (adjacent-channel rejection) --
     # The channelizer output covers ±if_rate/2 (~±150 kHz at 300k IF). Adjacent
@@ -864,6 +913,13 @@ def _fm_gain(audio: np.ndarray, target: float = 0.25, state: DemodState = _defau
 AM_IF_RATE = 48_000
 
 
+def _am_channel_taps(if_rate: int, bandwidth_hz: int) -> np.ndarray | None:
+    """Complex-IQ channel filter (+/- bandwidth) used before AM detection."""
+    if bandwidth_hz >= if_rate / 2 - 1_000:
+        return None
+    return _lowpass(if_rate, int(bandwidth_hz), taps=511)
+
+
 def demodulate_am(
     iq: np.ndarray,
     *,
@@ -875,6 +931,11 @@ def demodulate_am(
     # Channelize the IQ to a narrow IF first so the envelope detector only sees
     # the wanted AM channel, not the whole captured band (same root fix as WBFM).
     iq_if, if_rate = _channelize(np.asarray(iq, dtype=np.complex64), sample_rate, AM_IF_RATE, state=state)
+    # The envelope detector is non-linear: a neighbouring station must be
+    # filtered out BEFORE it, no audio filter can remove it afterwards.
+    pre = _am_channel_taps(if_rate, bandwidth_hz)
+    if pre is not None:
+        iq_if = _filter_complex_stateful(pre, iq_if, state=state)
     state._last_if_power_db = _signal_power_db(iq_if)
     envelope = np.abs(iq_if).astype(np.float32)
     envelope -= float(envelope.mean())
@@ -890,6 +951,18 @@ def demodulate_am(
 SSB_IF_RATE = 48_000
 
 
+# Long enough for a ~150 Hz transition at the 48 kHz IF, so the opposite
+# sideband and narrow CW neighbours are really rejected.
+SSB_FILTER_TAPS = 1023
+
+
+def _ssb_passband(mode: str, bandwidth_hz: int) -> tuple[float, float]:
+    """(centre, half-width) in Hz of the audio passband. Mirrored in Rust."""
+    if mode == "cw":
+        return CW_PITCH_HZ, bandwidth_hz / 2.0
+    return bandwidth_hz / 2.0, bandwidth_hz / 2.0
+
+
 def demodulate_ssb(
     iq: np.ndarray,
     *,
@@ -902,16 +975,21 @@ def demodulate_ssb(
     # Channelize to a low IF first so the sideband filter operates at a rate
     # where it can actually be steep.
     samples, if_rate = _channelize(np.asarray(iq, dtype=np.complex64), sample_rate, SSB_IF_RATE, state=state)
-    state._last_if_power_db = _signal_power_db(samples)
     if sideband.lower() == "lsb":
         samples = np.conj(samples)
-    taps = _lowpass(if_rate, bandwidth_hz, taps=255)
-    key = _taps_key(taps)
-    zi = state._filter_state.get(key)
-    if zi is None or zi.shape != (len(taps) - 1,):
-        zi = np.zeros(len(taps) - 1, dtype=np.complex64)
-    filtered, zf = lfilter(taps, [1.0], samples, zi=zi)
-    state._filter_state[key] = zf
+    # A real-tap lowpass passes +f and -f alike, so filtering at DC and taking
+    # the real part received BOTH sidebands. Shift the wanted passband's centre
+    # to DC, filter it there (one-sided selection), then shift it back.
+    centre_hz, half_hz = _ssb_passband(sideband.lower(), bandwidth_hz)
+    w = 2.0 * np.pi * centre_hz / if_rate
+    osc = np.exp(1j * (state._ssb_phase + w * np.arange(samples.size, dtype=np.float64)))
+    state._ssb_phase = float((state._ssb_phase + w * samples.size) % (2.0 * np.pi))
+    taps = _lowpass(if_rate, half_hz, taps=SSB_FILTER_TAPS)
+    narrow = _filter_complex_stateful(
+        taps, (samples * np.conj(osc)).astype(np.complex64), state=state
+    )
+    state._last_if_power_db = _signal_power_db(narrow)
+    filtered = narrow * osc
     audio_dec = _decimate(filtered.real.astype(np.float32), if_rate, audio_rate)
     return _agc(audio_dec, state=state)
 
@@ -1124,7 +1202,7 @@ def _build_native_chain(mode: str, sample_rate: int, audio_rate: int, bw: int):
         if_rate, stages = _channelizer_spec(sample_rate, AM_IF_RATE)
         for step, taps in stages:
             chain.add_channel_stage(step, taps)
-        chain.set_pre_filter(None)
+        chain.set_pre_filter(_am_channel_taps(if_rate, bw))
         audio_bw = max(500, min(bw, audio_rate // 2 - 500))
         chain.set_audio_filter(_lowpass(audio_rate, audio_bw))
         up, down = _resample_factors(if_rate, audio_rate)
@@ -1136,12 +1214,10 @@ def _build_native_chain(mode: str, sample_rate: int, audio_rate: int, bw: int):
         if_rate, stages = _channelizer_spec(sample_rate, SSB_IF_RATE)
         for step, taps in stages:
             chain.add_channel_stage(step, taps)
-        # SSB/CW: complex sideband lowpass is applied in the chain (conjugated
-        # first for LSB); no separate real audio lowpass, then AGC.
-        # For CW the carrier is shifted to +CW_PITCH_HZ, so the lowpass must
-        # extend past the pitch by half the selected CW bandwidth.
-        cutoff_hz = (CW_PITCH_HZ + bw / 2.0) if mode == "cw" else float(bw)
-        chain.set_pre_filter(_lowpass(if_rate, cutoff_hz, taps=255))
+        # SSB/CW: the chain shifts the passband centre to DC, applies this
+        # half-width lowpass and shifts back (see demodulate_ssb).
+        _centre_hz, half_hz = _ssb_passband(mode, bw)
+        chain.set_pre_filter(_lowpass(if_rate, half_hz, taps=SSB_FILTER_TAPS))
         chain.set_audio_filter(None)
         up, down = _resample_factors(if_rate, audio_rate)
         if if_rate == audio_rate:
@@ -1286,14 +1362,12 @@ def demodulate(
             iq_shifted, sample_rate=sample_rate, audio_rate=audio_rate, bandwidth_hz=bw, state=state
         )
     elif mode in {"usb", "lsb", "cw"}:
-        sideband = "usb" if mode == "cw" else mode
-        ssb_bw = int(CW_PITCH_HZ + bw / 2.0) if mode == "cw" else bw
         pcm = demodulate_ssb(
             iq_shifted,
             sample_rate=sample_rate,
             audio_rate=audio_rate,
-            sideband=sideband,
-            bandwidth_hz=ssb_bw,
+            sideband=mode,
+            bandwidth_hz=bw,
             state=state,
         )
     else:

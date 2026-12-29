@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import logging
 import math
+import time
+from uuid import uuid4
 
 import numpy as np
 
@@ -23,6 +25,12 @@ from .state import RadioConfig, RadioState
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+# A browser that lost its sockets keeps its listening settings this long, so a
+# network drop does not throw it back to the default station and mode.
+SESSION_GRACE_SECONDS = 600.0
+MAX_IDLE_SESSIONS = 256
 
 
 class BroadcastHub:
@@ -92,6 +100,7 @@ class ClientSession:
     demod_state: DemodState = field(default_factory=DemodState)
     signal_strength_db: float = -160.0
     squelch_open: bool = True
+    last_seen: float = field(default_factory=time.monotonic)
 
 
 class SdrPipeline:
@@ -104,6 +113,9 @@ class SdrPipeline:
             fft_size=settings.fft_size,
         )
         self.settings = settings
+        # Changes on every start, so browsers can tell the server restarted and
+        # re-send their settings instead of adopting the defaults.
+        self.instance_id = uuid4().hex
         self.state = RadioState(initial_config)
         self.ring = IQRingBuffer(settings.ring_slots, settings.block_size)
         self.waterfall = BroadcastHub(max_queue=2, drop_newest=True)
@@ -143,9 +155,26 @@ class SdrPipeline:
             self._client_refs[client_id] = n
         else:
             self._client_refs.pop(client_id, None)
-            # Last socket for this browser closed: drop its session. Native
-            # DSP objects are released by DemodState's finalizer/dict cleanup.
-            self.sessions.pop(client_id, None)
+            # Last socket for this browser closed: keep its settings for a
+            # possible reconnect, but release the (large) DSP state now.
+            session = self.sessions.get(client_id)
+            if session is not None:
+                session.demod_state = DemodState()
+                session.last_seen = time.monotonic()
+            self._purge_idle_sessions()
+
+    def _purge_idle_sessions(self) -> None:
+        """Forget settings of browsers that have been gone for too long."""
+        idle = sorted(
+            (s.last_seen, cid)
+            for cid, s in self.sessions.items()
+            if cid not in self._client_refs
+        )
+        cutoff = time.monotonic() - SESSION_GRACE_SECONDS
+        excess = len(idle) - MAX_IDLE_SESSIONS
+        for i, (seen, cid) in enumerate(idle):
+            if i < excess or seen < cutoff:
+                del self.sessions[cid]
 
     @property
     def unique_client_count(self) -> int:
@@ -155,15 +184,19 @@ class SdrPipeline:
         """Return (creating if needed) the listening session for a client."""
         session = self.sessions.get(cid)
         if session is None:
-            cfg = self.state.snapshot()
-            session = ClientSession(
-                offset_hz=0.0,
-                mode=cfg.mode,
-                demod_bw=cfg.demod_bw,
-                squelch=cfg.squelch,
-            )
+            session = self._default_session()
             self.sessions[cid] = session
+            self._purge_idle_sessions()
         return session
+
+    def _default_session(self) -> ClientSession:
+        cfg = self.state.snapshot()
+        return ClientSession(
+            offset_hz=0.0,
+            mode=cfg.mode,
+            demod_bw=cfg.demod_bw,
+            squelch=cfg.squelch,
+        )
 
     def reset_client_offsets(self) -> None:
         """Called when the shared hardware retunes: every client's band moved."""
@@ -204,7 +237,8 @@ class SdrPipeline:
             hub.client_count for hub in self.client_audio_hubs.values()
         )
         if cid is not None:
-            session = self.get_session(cid)
+            # Read-only: polling status must not create a stored session.
+            session = self.sessions.get(cid) or self._default_session()
             display_config = dataclasses.replace(
                 config,
                 mode=session.mode,
@@ -222,6 +256,7 @@ class SdrPipeline:
             signal_db = self._signal_strength_db
             squelch_open = self._squelch_open
         return {
+            "instance_id": self.instance_id,
             "source": self.source.name,
             "running": self._running and self.source.healthy,
             "ring_depth": self.ring.depth,

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,6 +14,10 @@ pub const TUNE_MIN_HZ: i64 = 500_000;
 pub const TUNE_MAX_HZ: i64 = 1_750_000_000;
 pub const VALID_FFT_SIZES: [i64; 5] = [2048, 4096, 8192, 16384, 32768];
 pub const AUDIO_RATE: u32 = 48_000;
+
+/// A browser that lost its sockets keeps its listening settings this long.
+const SESSION_GRACE: Duration = Duration::from_secs(600);
+const MAX_IDLE_SESSIONS: usize = 256;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RadioConfig {
@@ -95,10 +100,27 @@ pub struct ClientSession {
     pub squelch: f64,
     pub signal_strength_db: f32,
     pub squelch_open: bool,
+    pub last_seen: Instant,
+}
+
+impl ClientSession {
+    fn from_config(cfg: &RadioConfig) -> Self {
+        Self {
+            offset_hz: 0.0,
+            mode: cfg.mode.clone(),
+            demod_bw: cfg.demod_bw,
+            squelch: cfg.squelch,
+            signal_strength_db: -160.0,
+            squelch_open: true,
+            last_seen: Instant::now(),
+        }
+    }
 }
 
 #[allow(dead_code)]
 pub struct Shared {
+    /// Changes on every start, so browsers can detect a server restart.
+    instance_id: String,
     inner: RwLock<RadioInner>,
     pub waterfall_clients: AtomicUsize,
     pub audio_clients: AtomicUsize,
@@ -146,7 +168,11 @@ impl Shared {
         port: u16,
         dll_dir: Option<PathBuf>,
     ) -> Self {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         Self {
+            instance_id: format!("{started:x}"),
             inner: RwLock::new(RadioInner {
                 config,
                 tune_offset_hz: 0.0,
@@ -186,18 +212,54 @@ impl Shared {
             Some(c) if !c.is_empty() => c.to_string(),
             _ => format!("anon-{}", ANON.fetch_add(1, Ordering::Relaxed)),
         };
-        let mut map = self.clients.lock().unwrap();
-        *map.entry(key.clone()).or_insert(0) += 1;
+        *self
+            .clients
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_insert(0) += 1;
+        if cid.is_some_and(|c| !c.is_empty()) {
+            self.ensure_session(&key);
+        }
         key
     }
 
     pub fn unregister_client(&self, key: &str) {
-        let mut map = self.clients.lock().unwrap();
-        if let Some(n) = map.get_mut(key) {
-            if *n > 1 {
-                *n -= 1;
-            } else {
-                map.remove(key);
+        {
+            let mut map = self.clients.lock().unwrap();
+            match map.get_mut(key) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    return;
+                }
+                _ => {
+                    map.remove(key);
+                }
+            }
+        }
+        // Last socket closed: keep the settings for a possible reconnect.
+        if let Some(s) = self.sessions.lock().unwrap().get_mut(key) {
+            s.last_seen = Instant::now();
+        }
+        self.purge_idle_sessions();
+    }
+
+    /// Forget settings of browsers that have been gone for too long.
+    /// Must not be called with the sessions lock held.
+    fn purge_idle_sessions(&self) {
+        let connected: std::collections::HashSet<String> =
+            self.clients.lock().unwrap().keys().cloned().collect();
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut idle: Vec<(Instant, String)> = sessions
+            .iter()
+            .filter(|(id, _)| !connected.contains(*id))
+            .map(|(id, s)| (s.last_seen, id.clone()))
+            .collect();
+        idle.sort();
+        let excess = idle.len().saturating_sub(MAX_IDLE_SESSIONS);
+        for (i, (seen, id)) in idle.iter().enumerate() {
+            if i < excess || seen.elapsed() > SESSION_GRACE {
+                sessions.remove(id);
             }
         }
     }
@@ -219,23 +281,21 @@ impl Shared {
         g.config.center_freq as f64 + g.tune_offset_hz
     }
 
-    /// Return (creating if needed) the listening session for a browser.
+    /// Listening session for a browser, or the defaults. Read-only, so that
+    /// polling /api/status with made-up ids cannot grow the map.
     pub fn get_session(&self, cid: &str) -> ClientSession {
-        if let Some(existing) = self.sessions.lock().unwrap().get(cid) {
-            return existing.clone();
-        }
+        let existing = self.sessions.lock().unwrap().get(cid).cloned();
+        existing.unwrap_or_else(|| ClientSession::from_config(&self.config()))
+    }
+
+    /// Create the stored session for a connected browser if it is missing.
+    fn ensure_session(&self, cid: &str) {
         let cfg = self.config();
-        let mut map = self.sessions.lock().unwrap();
-        map.entry(cid.to_string())
-            .or_insert_with(|| ClientSession {
-                offset_hz: 0.0,
-                mode: cfg.mode.clone(),
-                demod_bw: cfg.demod_bw,
-                squelch: cfg.squelch,
-                signal_strength_db: -160.0,
-                squelch_open: true,
-            })
-            .clone()
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(cid.to_string())
+            .or_insert_with(|| ClientSession::from_config(&cfg));
     }
 
     pub fn tuned_freq_for(&self, cid: Option<&str>) -> f64 {
@@ -454,14 +514,7 @@ impl Shared {
                 self.reset_client_offsets_locked(&mut inner);
             }
             let mut sessions = self.sessions.lock().unwrap();
-            let sess = sessions.entry(id.to_string()).or_insert_with(|| ClientSession {
-                offset_hz: 0.0,
-                mode: cur.mode.clone(),
-                demod_bw: cur.demod_bw,
-                squelch: cur.squelch,
-                signal_strength_db: -160.0,
-                squelch_open: true,
-            });
+            let sess = sessions.entry(id.to_string()).or_insert_with(|| ClientSession::from_config(&cur));
             sess.mode = next_mode;
             sess.demod_bw = next_bw;
             sess.squelch = next_squelch;
@@ -471,6 +524,8 @@ impl Shared {
             display.demod_bw = sess.demod_bw;
             display.squelch = sess.squelch;
             let final_offset = sess.offset_hz;
+            drop(sessions);
+            self.purge_idle_sessions();
             Ok((display, recentered, final_offset))
         } else {
             inner.tune_offset_hz = new_offset;
@@ -526,6 +581,7 @@ impl Shared {
             ),
         };
         json!({
+            "instance_id": self.instance_id,
             "source": self.source_name(),
             "running": self.running.load(Ordering::Relaxed),
             "ring_depth": 0,

@@ -107,8 +107,7 @@ class RadioState:
         # Display-only view state. Kept OUT of RadioConfig so that scrolling the
         # waterfall never triggers a hardware reconfigure in the capture thread.
         # Perceived zoom is what the user dialed in (relative to BASE_RATE);
-        # _zoom is the RESIDUAL digital zoom the DSP applies on top of whatever
-        # hardware rate we auto-selected for that perceived zoom.
+        # _zoom is the digital zoom the DSP applies (the same value).
         self._perceived_zoom: float = 1.0
         self._zoom: float = 1.0
         # Where, inside the captured band, the user is actually listening. This
@@ -153,11 +152,8 @@ class RadioState:
         pan: float | None = None,
         pan_hz: float | None = None,
     ) -> None:
-        """Update the view. Zoom is PERCEIVED zoom (relative to BASE_RATE). When
-        it crosses a hardware-rate threshold we retune the tuner to a narrower
-        native rate centred on the tuned signal -- giving real ADC resolution on
-        that band (sharp + no DSP lag) -- and apply only the leftover digital
-        zoom. The visible span (BASE_RATE/zoom) stays continuous across switches.
+        """Update the view. Zoom is purely digital and relative to the captured
+        band: the visible span is sample_rate/zoom.
 
         ``pan`` is the view centre as a 0..1 fraction of the captured band.
         ``pan_hz`` is the same thing expressed as an ABSOLUTE frequency (Hz) --
@@ -168,32 +164,9 @@ class RadioState:
         with self._lock:
             if zoom is not None:
                 self._perceived_zoom = max(1.0, min(64.0, float(zoom)))
-                target_rate = hw_rate_for_zoom(self._perceived_zoom)
-                cur_rate = int(self._config.sample_rate)
-
-                if target_rate != cur_rate:
-                    # Retune the hardware: centre the narrower band on the signal
-                    # the user is listening to so audio keeps working, then reset
-                    # the listening point (now at band centre) and the pan.
-                    new_center = int(round(self.tuned_freq))
-                    self._config = RadioConfig(
-                        center_freq=new_center,
-                        sample_rate=target_rate,
-                        gain=self._config.gain,
-                        mode=self._config.mode,
-                        ppm=self._config.ppm,
-                        fft_size=self._config.fft_size,
-                        demod_bw=self._config.demod_bw,
-                        squelch=self._config.squelch,
-                        rtl_agc=self._config.rtl_agc,
-                        bias_tee=self._config.bias_tee,
-                        direct_sampling=self._config.direct_sampling,
-                    )
-                    self._tune_offset_hz = 0.0
-                    self._pan = 0.5
-
-                # Residual digital zoom on top of whatever hardware rate is now set.
-                self._zoom = digital_zoom_for(self._perceived_zoom, int(self._config.sample_rate))
+                # Purely digital: never touch the hardware rate here, otherwise
+                # a user-selected SDR_RATE is lost on the first view message.
+                self._zoom = self._perceived_zoom
 
                 # Edge-follow: if zooming in would push the tuned signal out of
                 # the visible window, re-centre the window on it (or move just
@@ -210,7 +183,15 @@ class RadioState:
             if pan_hz is not None:
                 self._apply_pan_hz(float(pan_hz))
             elif pan is not None:
-                self._pan = min(1.0, max(0.0, float(pan)))
+                self._pan = float(pan)
+            self._clamp_pan()
+
+    def _clamp_pan(self) -> None:
+        """Keep the whole visible window inside the captured band. A window
+        hanging over the edge wraps around and shows ghosts of signals from the
+        opposite end of the band."""
+        half_span = 0.5 / max(1.0, self._zoom)
+        self._pan = min(1.0 - half_span, max(half_span, self._pan))
 
     # Allowed hardware tuning range (Hz). The RTL-SDR Blog V4 (R828D) covers
     # ~0.5 MHz - 1.75 GHz (librtlsdr handles the V4 HF/upconverter path below
@@ -300,9 +281,10 @@ class RadioState:
             hi = self._pan + half_span
             # Only move the view if the tuned point left the visible window.
             if tuned_pan < lo:
-                self._pan = min(1.0, max(0.0, tuned_pan + half_span * 0.9))
+                self._pan = tuned_pan + half_span * 0.9
             elif tuned_pan > hi:
-                self._pan = min(1.0, max(0.0, tuned_pan - half_span * 0.9))
+                self._pan = tuned_pan - half_span * 0.9
+            self._clamp_pan()
 
     def update(
         self,

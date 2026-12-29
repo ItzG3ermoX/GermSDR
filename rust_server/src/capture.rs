@@ -194,6 +194,8 @@ struct RtlApi {
 struct RtlDevice {
     api: RtlApi,
     dev: *mut c_void,
+    /// Correction currently programmed into this handle (a new one is at 0).
+    applied_ppm: i32,
 }
 unsafe impl Send for RtlDevice {}
 
@@ -203,7 +205,7 @@ fn library_candidates(dll_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
     } else if cfg!(target_os = "macos") {
         &["librtlsdr.dylib", "librtlsdr.so"]
     } else {
-        &["librtlsdr.so", "librtlsdr.so.0", "librtlsdr.so.1"]
+        &["librtlsdr.so", "librtlsdr.so.0", "librtlsdr.so.2", "librtlsdr.so.1"]
     };
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = dll_dir {
@@ -231,6 +233,11 @@ fn library_candidates(dll_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
                 out.push(p);
             }
         }
+    }
+    // Bare names last: the system loader finds a packaged librtlsdr
+    // (e.g. /usr/lib/x86_64-linux-gnu on Debian).
+    if !cfg!(target_os = "windows") {
+        out.extend(names.iter().map(PathBuf::from));
     }
     out
 }
@@ -325,7 +332,7 @@ impl RtlDevice {
             unsafe {
                 let _ = (api.reset_buffer)(dev);
             }
-            return Ok(Self { api, dev });
+            return Ok(Self { api, dev, applied_ppm: 0 });
         }
         Err(if last_err.is_empty() {
             "librtlsdr library not found".to_string()
@@ -338,13 +345,20 @@ impl RtlDevice {
         let api = &self.api;
         let dev = self.dev;
         let _ = (api.set_sample_rate)(dev, cfg.sample_rate);
+        let ppm = cfg.ppm.round() as i32;
+        if ppm != self.applied_ppm {
+            // -2 means "already set to this value".
+            let r = (api.set_freq_correction)(dev, ppm);
+            if r == 0 || r == -2 {
+                self.applied_ppm = ppm;
+            } else {
+                eprintln!("[capture] frequency correction to {ppm} ppm failed ({r})");
+            }
+        }
         let _ = (api.set_center_freq)(dev, cfg.center_freq as u32);
         if let Some(f) = api.set_tuner_bandwidth {
             let bw = 600_000u32.max(cfg.sample_rate.min(1_500_000));
             let _ = f(dev, bw);
-        }
-        if cfg.ppm != 0.0 {
-            let _ = (api.set_freq_correction)(dev, cfg.ppm.round() as i32);
         }
         let gl = cfg.gain.to_lowercase();
         if gl == "auto" || gl == "-1" {

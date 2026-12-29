@@ -24,6 +24,15 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
+/// Bump together with ABI_VERSION in backend/native.py when the meaning of the
+/// parameters/taps passed over the C ABI changes.
+pub const DSP_ABI_VERSION: u32 = 2;
+
+#[no_mangle]
+pub extern "C" fn germsdr_dsp_abi_version() -> u32 {
+    DSP_ABI_VERSION
+}
+
 // ---------------------------------------------------------------------------
 // Shared FIR dot-product helpers (taps are stored reversed for contiguous
 // forward reads; unrolled loops give the compiler independent accumulators).
@@ -267,65 +276,62 @@ pub fn spectrum_db(iq: &[Complex32], window: &[f32], nfft: usize) -> Vec<f32> {
     out
 }
 
-/// Safe Rust API: stateless polyphase rational resampling of complex IQ.
-/// `taps` are designed at the upsampled rate (see `design_lowpass_nyquist` in
-/// the server crate); output length is ceil(input.len() * up / down).
-pub fn resample_poly_complex(
-    input: &[Complex32],
-    up: u32,
-    down: u32,
-    taps: &[f32],
-) -> Vec<Complex32> {
-    if input.is_empty() || up == 0 || down == 0 || taps.is_empty() {
-        return Vec::new();
+/// Safe Rust API: streaming polyphase rational resampler for complex IQ.
+/// History and output timing carry over between blocks, so consecutive blocks
+/// join without a phase or timing jump. `taps` are designed at the upsampled
+/// rate.
+pub struct ComplexResampler {
+    up: u64,
+    down: u64,
+    phases: Vec<Vec<f32>>,
+    /// Last `hist_len` input samples.
+    buf: Vec<Complex32>,
+    hist_len: usize,
+    /// Position of the next output, in 1/up input samples from the start of
+    /// the next block.
+    next_pos: u64,
+}
+
+impl ComplexResampler {
+    pub fn new(up: u32, down: u32, taps: &[f32]) -> Option<Self> {
+        if up == 0 || down == 0 || taps.is_empty() {
+            return None;
+        }
+        let up_u = up as usize;
+        let phases: Vec<Vec<f32>> = (0..up_u)
+            .map(|p| {
+                let mut v: Vec<f32> = taps.iter().skip(p).step_by(up_u).copied().collect();
+                v.reverse();
+                v
+            })
+            .collect();
+        let hist_len = phases.iter().map(Vec::len).max().unwrap_or(1).max(1) - 1;
+        Some(Self {
+            up: up as u64,
+            down: down as u64,
+            phases,
+            buf: vec![Complex32::new(0.0, 0.0); hist_len],
+            hist_len,
+            next_pos: 0,
+        })
     }
-    let up_u = up as usize;
-    let mut phases: Vec<Vec<f32>> = Vec::with_capacity(up_u);
-    let mut max_len = 0usize;
-    for p in 0..up_u {
-        let mut v = Vec::new();
-        let mut idx = p;
-        while idx < taps.len() {
-            v.push(taps[idx]);
-            idx += up_u;
+
+    pub fn process(&mut self, input: &[Complex32]) -> Vec<Complex32> {
+        self.buf.extend_from_slice(input);
+        let end = input.len() as u64 * self.up;
+        let mut out = Vec::with_capacity((end / self.down) as usize + 1);
+        while self.next_pos < end {
+            let q = (self.next_pos / self.up) as usize;
+            let taps = &self.phases[(self.next_pos % self.up) as usize];
+            let stop = self.hist_len + q + 1;
+            let (re, im) = dot_complex(taps, &self.buf[stop - taps.len()..stop]);
+            out.push(Complex32::new(re, im));
+            self.next_pos += self.down;
         }
-        v.reverse();
-        if v.len() > max_len {
-            max_len = v.len();
-        }
-        phases.push(v);
+        self.next_pos -= end;
+        self.buf.drain(..input.len());
+        out
     }
-    let hist_len = max_len.saturating_sub(1);
-    let mut buf: Vec<Complex32> = vec![Complex32::new(0.0, 0.0); hist_len];
-    buf.extend_from_slice(input);
-    let n = input.len() as u64;
-    let up64 = up as u64;
-    let down64 = down as u64;
-    let mut out = Vec::with_capacity(((input.len() as u64 * up64).div_ceil(down64)) as usize + 1);
-    let mut m = 0u64;
-    loop {
-        let q = (m * down64) / up64;
-        if q >= n {
-            break;
-        }
-        let p = ((m * down64) % up64) as usize;
-        let ph = &phases[p];
-        let lp = ph.len();
-        if lp == 0 {
-            out.push(Complex32::new(0.0, 0.0));
-        } else {
-            let start_i = q as i64 - (lp as i64 - 1) + hist_len as i64;
-            if start_i < 0 || (start_i as usize + lp) > buf.len() {
-                out.push(Complex32::new(0.0, 0.0));
-            } else {
-                let s = start_i as usize;
-                let (re, im) = dot_complex(ph, &buf[s..s + lp]);
-                out.push(Complex32::new(re, im));
-            }
-        }
-        m += 1;
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -803,7 +809,6 @@ pub struct DemodChain {
     mode: Mode,
     sample_rate: u32,
     audio_rate: u32,
-    #[allow(dead_code)]
     bandwidth_hz: u32,
     decimator: Decimator,
     pre_fir: Option<FirComplex>,
@@ -811,6 +816,7 @@ pub struct DemodChain {
     audio_fir: Option<FirReal>,
     resampler: Option<PolyResampler>,
     tune_phase: f64,
+    ssb_phase: f64,
     tune_offset_active: f64,
     last_offset: Option<f64>,
     fm_last: Complex32,
@@ -851,6 +857,7 @@ impl DemodChain {
             audio_fir: None,
             resampler: None,
             tune_phase: 0.0,
+            ssb_phase: 0.0,
             tune_offset_active: 0.0,
             last_offset: None,
             fm_last: Complex32::new(0.0, 0.0),
@@ -1089,7 +1096,13 @@ impl DemodChain {
     }
 
     fn process_am(&mut self, shifted: &[Complex32]) -> Vec<f32> {
-        let iq_if = self.decimator.process_vec(shifted);
+        let mut iq_if = self.decimator.process_vec(shifted);
+        // Channel filter before the non-linear envelope detector.
+        if let Some(pre) = &mut self.pre_fir {
+            let mut out = Vec::new();
+            pre.process_vec(&iq_if, &mut out);
+            iq_if = out;
+        }
         self.last_if_power_db = signal_power_db(&iq_if);
         if iq_if.is_empty() {
             return Vec::new();
@@ -1110,8 +1123,8 @@ impl DemodChain {
 
     fn process_ssb(&mut self, shifted: &[Complex32]) -> Vec<f32> {
         let mut iq_if = self.decimator.process_vec(shifted);
-        self.last_if_power_db = signal_power_db(&iq_if);
         if iq_if.is_empty() {
+            self.last_if_power_db = -160.0;
             return Vec::new();
         }
         if self.mode == Mode::Lsb {
@@ -1119,12 +1132,32 @@ impl DemodChain {
                 c.im = -c.im;
             }
         }
+        // Shift the passband centre to DC, lowpass, shift back. The real-tap
+        // lowpass alone is symmetric around DC and passes both sidebands.
+        let centre_hz = if self.mode == Mode::Cw {
+            CW_PITCH_HZ
+        } else {
+            self.bandwidth_hz as f64 / 2.0
+        };
+        let w = 2.0 * PI * centre_hz / self.effective_if_rate() as f64;
+        let phase0 = self.ssb_phase;
+        let osc: Vec<Complex32> = (0..iq_if.len())
+            .map(|i| {
+                let (s, c) = (phase0 + w * i as f64).sin_cos();
+                Complex32::new(c as f32, s as f32)
+            })
+            .collect();
+        self.ssb_phase = (phase0 + w * iq_if.len() as f64) % (2.0 * PI);
+        for (x, o) in iq_if.iter_mut().zip(&osc) {
+            *x *= o.conj();
+        }
         if let Some(pre) = &mut self.pre_fir {
             let mut out = Vec::new();
             pre.process_vec(&iq_if, &mut out);
             iq_if = out;
         }
-        let real: Vec<f32> = iq_if.iter().map(|c| c.re).collect();
+        self.last_if_power_db = signal_power_db(&iq_if);
+        let real: Vec<f32> = iq_if.iter().zip(&osc).map(|(x, o)| (x * o).re).collect();
         let audio_dec = self.resample(&real);
         self.apply_agc(&audio_dec)
     }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use germsdr_dsp::{resample_poly_complex, spectrum_db, DemodChain};
+use germsdr_dsp::{spectrum_db, ComplexResampler, DemodChain};
 use rustfft::num_complex::Complex32;
 
 use crate::filter;
@@ -121,6 +121,9 @@ pub struct WaterfallView {
     pub pan: f64,
     acc_key: Option<(u32, u32, u32, i64)>,
     acc: Vec<Complex32>,
+    /// Down-converter state, continuous across blocks of the same view.
+    mix_phase: f64,
+    resampler: Option<ComplexResampler>,
 }
 
 impl WaterfallView {
@@ -130,15 +133,21 @@ impl WaterfallView {
             pan: 0.5,
             acc_key: None,
             acc: Vec::new(),
+            mix_phase: 0.0,
+            resampler: None,
         }
     }
 
     pub fn set_zoom(&mut self, zoom: f64) {
         self.zoom = zoom.clamp(1.0, 64.0);
+        self.set_pan(self.pan);
     }
 
     pub fn set_pan(&mut self, pan: f64) {
-        self.pan = pan.clamp(0.0, 1.0);
+        // Keep the whole window inside the captured band: beyond the edge the
+        // spectrum wraps around and shows ghosts from the opposite end.
+        let half = 0.5 / self.zoom.max(1.0);
+        self.pan = pan.clamp(half, 1.0 - half);
     }
 
     /// Returns (encoded uint8 bins, slice_center_hz, slice_rate_hz).
@@ -165,32 +174,7 @@ impl WaterfallView {
         let freq_shift = offset * sample_rate as f64;
         let slice_center = center_freq + freq_shift;
 
-        let n = iq.len();
-        let w = -2.0 * PI * freq_shift / sample_rate as f64;
-        let mut shifted: Vec<Complex32> = Vec::with_capacity(n);
-        for (i, s) in iq.iter().enumerate() {
-            let phase = w * i as f64;
-            let (sinp, cosp) = phase.sin_cos();
-            let re = s.re * (cosp as f32) - s.im * (sinp as f32);
-            let im = s.im * (cosp as f32) + s.re * (sinp as f32);
-            shifted.push(Complex32::new(re, im));
-        }
-
         let (up, down) = limit_denominator(1.0 / zoom, 256);
-        let narrowed = if up == down {
-            shifted
-        } else {
-            let taps = filter::resample_taps(up, down);
-            resample_poly_complex(&shifted, up, down, &taps)
-        };
-        let slice_rate = sample_rate as f64 * up as f64 / down as f64;
-
-        let perceived_zoom = if slice_rate > 0.0 {
-            BASE_RATE / slice_rate
-        } else {
-            zoom
-        };
-        let target_nfft = zoom_target_nfft(perceived_zoom, fft_size);
         let key = (
             sample_rate,
             up,
@@ -200,7 +184,38 @@ impl WaterfallView {
         if self.acc_key != Some(key) {
             self.acc.clear();
             self.acc_key = Some(key);
+            self.mix_phase = 0.0;
+            self.resampler = if up == down {
+                None
+            } else {
+                ComplexResampler::new(up, down, &filter::resample_taps(up, down))
+            };
         }
+
+        let n = iq.len();
+        let w = -2.0 * PI * freq_shift / sample_rate as f64;
+        let mut shifted: Vec<Complex32> = Vec::with_capacity(n);
+        for (i, s) in iq.iter().enumerate() {
+            let phase = self.mix_phase + w * i as f64;
+            let (sinp, cosp) = phase.sin_cos();
+            let re = s.re * (cosp as f32) - s.im * (sinp as f32);
+            let im = s.im * (cosp as f32) + s.re * (sinp as f32);
+            shifted.push(Complex32::new(re, im));
+        }
+
+        self.mix_phase = (self.mix_phase + w * n as f64) % (2.0 * PI);
+        let narrowed = match &mut self.resampler {
+            Some(r) => r.process(&shifted),
+            None => shifted,
+        };
+        let slice_rate = sample_rate as f64 * up as f64 / down as f64;
+
+        let perceived_zoom = if slice_rate > 0.0 {
+            BASE_RATE / slice_rate
+        } else {
+            zoom
+        };
+        let target_nfft = zoom_target_nfft(perceived_zoom, fft_size);
         self.acc.extend_from_slice(&narrowed);
         if self.acc.len() > target_nfft {
             let drop = self.acc.len() - target_nfft;
@@ -322,7 +337,13 @@ pub fn build_chain(
         }
         "am" => {
             let if_rate = channelize(&mut chain, sample_rate, AM_IF_RATE);
-            chain.configure_pre_filter(None);
+            // Channel filter before the non-linear envelope detector.
+            if (bw as f64) < if_rate as f64 / 2.0 - 1000.0 {
+                let h = filter::lowpass_hamming(if_rate, bw as f64, 511);
+                chain.configure_pre_filter(Some(&h));
+            } else {
+                chain.configure_pre_filter(None);
+            }
             let audio_bw = bw.min(audio_rate / 2 - 500).max(500);
             let h = filter::lowpass_hamming(audio_rate, audio_bw as f64, 127);
             chain.configure_audio_filter(Some(&h));
@@ -330,18 +351,71 @@ pub fn build_chain(
         }
         _ => {
             let if_rate = channelize(&mut chain, sample_rate, SSB_IF_RATE);
-            // CW: carrier is shifted to +700 Hz BFO pitch; widen the USB
-            // lowpass by the pitch + half the selected CW bandwidth.
-            let cutoff = if mode == "cw" {
-                700.0 + bw as f64 / 2.0
-            } else {
-                bw as f64
-            };
-            let h = filter::lowpass_hamming(if_rate, cutoff, 255);
+            // The chain shifts the passband centre to DC, applies this
+            // half-width lowpass and shifts back (one-sided selection).
+            let h = filter::lowpass_hamming(if_rate, bw as f64 / 2.0, 1023);
             chain.configure_pre_filter(Some(&h));
             chain.configure_audio_filter(None);
             configure_resampler(&mut chain, if_rate, audio_rate);
         }
     }
     Some(chain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FS: u32 = 2_400_000;
+    const BLOCK: usize = 65_536;
+
+    fn tone(freq: f64, start: usize) -> Vec<Complex32> {
+        (start..start + BLOCK)
+            .map(|n| {
+                let p = 2.0 * PI * ((freq / FS as f64 * n as f64) % 1.0);
+                Complex32::new(0.1 * p.cos() as f32, 0.1 * p.sin() as f32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn zoom_keeps_carrier_narrow_off_centre() {
+        for zoom in [8.0, 10.7, 64.0] {
+            let mut view = WaterfallView::new();
+            view.set_zoom(zoom);
+            view.set_pan(0.6234);
+            let freq = 0.1234 * FS as f64 + 0.3 * FS as f64 / zoom;
+            let mut bins = Vec::new();
+            for i in 0..70 {
+                bins = view.compute(&tone(freq, i * BLOCK), 32_768, FS, 0.0).0;
+            }
+            let max = *bins.iter().max().unwrap();
+            // 1 step = 0.78 dB, so 50 steps is about 40 dB.
+            let strong: Vec<usize> =
+                (0..bins.len()).filter(|&i| bins[i] as i32 > max as i32 - 50).collect();
+            assert!(strong[strong.len() - 1] - strong[0] <= 6, "zoom {zoom}: smeared");
+        }
+    }
+
+    #[test]
+    fn window_stays_inside_band() {
+        let mut view = WaterfallView::new();
+        view.set_zoom(32.0);
+        view.set_pan(0.02);
+        view.set_zoom(2.0);
+        assert!((view.pan - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ssb_selects_one_sideband() {
+        let power = |mode: &str, freq: f64| {
+            let mut chain = build_chain(mode, FS, 48_000, 3000).unwrap();
+            for i in 0..10 {
+                chain.process_block(&tone(freq, i * BLOCK), 0.0, -160.0);
+            }
+            chain.last_if_power()
+        };
+        assert!(power("usb", 1000.0) - power("usb", -1000.0) > 45.0);
+        assert!(power("lsb", -1000.0) - power("lsb", 1000.0) > 45.0);
+    }
 }

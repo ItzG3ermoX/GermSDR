@@ -14,6 +14,7 @@ Search order:
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
 from pathlib import Path
@@ -28,6 +29,11 @@ _LIB: ctypes.CDLL | None = None
 _DLL_DIR_HANDLES: list[object] = []
 
 _f32_p = ctypes.POINTER(ctypes.c_float)
+
+# Must match DSP_ABI_VERSION in rust_dsp/src/lib.rs. Bumped whenever the meaning
+# of the taps/parameters passed to the library changes, so a stale build is
+# rejected (NumPy fallback) instead of silently producing wrong audio.
+ABI_VERSION = 2
 
 
 def _library_names() -> tuple[str, ...]:
@@ -55,6 +61,15 @@ def _candidate_paths() -> Iterable[Path]:
 
 
 def _configure(lib: ctypes.CDLL) -> None:
+    try:
+        version_fn = lib.germsdr_dsp_abi_version
+    except AttributeError:
+        raise RuntimeError("outdated build, run rust_dsp/build.ps1 again") from None
+    version_fn.argtypes = []
+    version_fn.restype = ctypes.c_uint32
+    if version_fn() != ABI_VERSION:
+        raise RuntimeError("version mismatch, run rust_dsp/build.ps1 again")
+
     lib.germsdr_spectrum_db.argtypes = [
         _f32_p, ctypes.c_size_t, _f32_p, ctypes.c_size_t,
         ctypes.c_float, ctypes.c_size_t, _f32_p,
@@ -152,6 +167,10 @@ def _load() -> None:
             # than crashing backend import.
             errors.append(f"{path}: {exc}")
     LOAD_ERROR = "; ".join(errors) if errors else "native DSP library not built"
+    if errors:
+        logging.getLogger(__name__).warning(
+            "Native DSP not loaded, using the slower NumPy path: %s", LOAD_ERROR
+        )
 
 
 _load()

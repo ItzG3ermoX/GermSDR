@@ -14,6 +14,7 @@ import {
 import { binToDb, computeAutoContrast, sliderToZoom, zoomToSlider } from './view-utils';
 
 interface ApiStatus {
+  instance_id?: string;
   source: string;
   running: boolean;
   ring_depth: number;
@@ -119,9 +120,16 @@ function sendView(zoom: number, pan?: number, anchorX?: number): void {
 
 function ensureRenderer(fftSize: number): WaterfallRenderer {
   if (!renderer || fftSize !== currentFft) {
-    renderer?.destroy();
+    const previous = renderer;
+    previous?.destroy();
     currentFft = fftSize;
     renderer = new WaterfallRenderer(ui.canvas, fftSize);
+    if (previous) {
+      // The server keeps the view across an FFT-size change; so must we.
+      renderer.zoom = previous.zoom;
+      renderer.pan = previous.pan;
+      renderer.setDragOffset(previous.currentDragOffset);
+    }
     renderer.setColorMap(selectedPalette(ui.paletteSelect));
     renderer.onViewChange = sendView;
     // When the wheel or pinch changes zoom, mirror it onto the slider so the
@@ -169,6 +177,12 @@ function snapFreq(hz: number): number {
   return Math.round(hz / override) * override;
 }
 
+// Arrow-key step: the snap step while snapping is on, otherwise 1 kHz.
+function nudgeStepHz(): number {
+  const step = Number(ui.snapStep.value.trim()) * 1_000_000;
+  return ui.snapEnabled.checked && Number.isFinite(step) && step > 0 ? step : 1000;
+}
+
 interface TuneResponse {
   ok: boolean;
   config: {
@@ -183,7 +197,23 @@ interface TuneResponse {
   recentered: boolean;
 }
 
+// Number of tune requests started / still running. A status reply requested
+// before (or during) a tune describes the old state and must not overwrite the
+// controls: the next tune would send that old mode/frequency back.
+let tuneCount = 0;
+let tunesInFlight = 0;
+
 async function tune(): Promise<void> {
+  tuneCount += 1;
+  tunesInFlight += 1;
+  try {
+    await sendTune();
+  } finally {
+    tunesInFlight -= 1;
+  }
+}
+
+async function sendTune(): Promise<void> {
   const rawInput = ui.frequencyInput.value;
   const oldTunedFreq = tunedFreq;
   // Snap BEFORE mutating the input so error recovery can restore the raw value.
@@ -334,7 +364,11 @@ function updateSignalMeter(signalDb: number, squelchOpen: boolean): void {
   }
 }
 
+let serverInstance: string | undefined;
+let restoring = false;
+
 async function refreshStatus(): Promise<void> {
+  const tunesBefore = tuneCount;
   let response: Response;
   try {
     response = await fetch(clientApi('/api/status'));
@@ -349,6 +383,23 @@ async function refreshStatus(): Promise<void> {
   } catch {
     return;
   }
+  if (restoring || tunesInFlight > 0 || tuneCount !== tunesBefore) return;
+  if (serverInstance !== undefined && status.instance_id !== serverInstance) {
+    // The server restarted and forgot this browser. The controls still show
+    // the user's settings: send them back instead of adopting the defaults.
+    restoring = true;
+    try {
+      ui.frequencyInput.value = String(Math.round(tunedFreq));
+      await tune();
+      serverInstance = status.instance_id;
+    } catch {
+      // Not ready yet: try again on the next poll.
+    } finally {
+      restoring = false;
+    }
+    return;
+  }
+  serverInstance = status.instance_id;
   ui.sourceLabel.textContent = status.running ? status.source : 'stopped';
   lastHardwareCenter = status.config.center_freq;
   lastHardwareRate = status.config.sample_rate;
@@ -1131,9 +1182,7 @@ window.addEventListener('keydown', (event) => {
     case 'ArrowRight': {
       // Nudge frequency up by the snap step (or 1 kHz if no snap)
       event.preventDefault();
-      const raw = ui.snapStep.value.trim();
-      let step = raw ? Number(raw) * 1_000_000 : 1000;
-      if (!Number.isFinite(step) || step <= 0) step = 1000;
+      const step = nudgeStepHz();
       const next = Math.min(1_750_000_000, Math.round((Number(ui.frequencyInput.value) || 0) + step));
       ui.frequencyInput.value = String(next);
       void tune().catch((error: unknown) => {
@@ -1145,9 +1194,7 @@ window.addEventListener('keydown', (event) => {
     case 'ArrowLeft': {
       // Nudge frequency down by the snap step
       event.preventDefault();
-      const raw = ui.snapStep.value.trim();
-      let step = raw ? Number(raw) * 1_000_000 : 1000;
-      if (!Number.isFinite(step) || step <= 0) step = 1000;
+      const step = nudgeStepHz();
       const next = Math.max(500_000, Math.min(1_750_000_000, Math.round((Number(ui.frequencyInput.value) || 0) - step)));
       ui.frequencyInput.value = String(next);
       void tune().catch((error: unknown) => {

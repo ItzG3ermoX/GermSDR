@@ -14,7 +14,11 @@ class SdrAudioProcessor extends AudioWorkletProcessor {
 
     // Don't start playing until we have ~80ms buffered (avoids immediate underrun)
     this._TARGET = 3840; // 80ms at 48kHz
+    // More than this means the page or network stalled and data arrived in a
+    // burst. Skip ahead, otherwise the audio stays late until it is restarted.
+    this._MAX = 24000; // 500ms at 48kHz
     this._ready = false;
+    this._glide = 0; // decaying offset that hides the step after a skip
     this._last = 0; // last output sample, for click-free underrun fades
 
     this.port.onmessage = ({ data }) => {
@@ -29,6 +33,13 @@ class SdrAudioProcessor extends AudioWorkletProcessor {
           // overflow: drop oldest
           this._rd = (this._rd + 1) % this._RING;
         }
+      }
+      // Keep the newest packet plus the normal jitter margin.
+      const keep = src.length + this._TARGET;
+      if (this._count > Math.max(this._MAX, 2 * keep)) {
+        this._rd = (this._rd + this._count - keep) % this._RING;
+        this._count = keep;
+        this._glide = this._last - this._buf[this._rd];
       }
     };
   }
@@ -57,7 +68,8 @@ class SdrAudioProcessor extends AudioWorkletProcessor {
     }
 
     for (let i = 0; i < n; i++) {
-      const v = this._buf[this._rd];
+      const v = this._buf[this._rd] + this._glide;
+      this._glide *= 0.98;
       this._rd = (this._rd + 1) % this._RING;
       this._count--;
       L[i] = v;

@@ -132,6 +132,7 @@ export class WaterfallRenderer {
   private quadBuffer!: WebGLBuffer;
   private rowBuffer: Uint8Array;
   private writeRow = 0;
+  private readonly listeners = new AbortController();
   private readonly sourceWidth: number;
   private readonly textureWidth: number;
   private readonly height: number;
@@ -188,6 +189,9 @@ export class WaterfallRenderer {
 
   private setupZoomPan(): void {
     const canvas = this.canvas;
+    // Removed in destroy(): the canvas outlives the renderer (FFT-size change),
+    // and a leftover renderer would keep zooming with its own stale state.
+    const { signal } = this.listeners;
 
     // Mouse wheel: zoom in/out around the frequency under the cursor.
     canvas.addEventListener('wheel', (e) => {
@@ -195,7 +199,7 @@ export class WaterfallRenderer {
       const rect = canvas.getBoundingClientRect();
       const anchorX = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
       this.setZoom(this.zoom * (e.deltaY < 0 ? 1.25 : 0.8), anchorX);
-    }, { passive: false });
+    }, { passive: false, signal });
 
     // Touch pinch zoom around the pinch midpoint.
     let lastTouchDist = 0;
@@ -208,7 +212,7 @@ export class WaterfallRenderer {
         const mid = (e.touches[0].clientX + e.touches[1].clientX) / 2;
         lastTouchMidX = Math.min(1, Math.max(0, (mid - rect.left) / Math.max(1, rect.width)));
       }
-    }, { passive: true });
+    }, { passive: true, signal });
     canvas.addEventListener('touchmove', (e) => {
       if (e.touches.length === 2) {
         const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -216,7 +220,7 @@ export class WaterfallRenderer {
         if (lastTouchDist > 0) this.setZoom(this.zoom * (dist / lastTouchDist), lastTouchMidX);
         lastTouchDist = dist;
       }
-    }, { passive: true });
+    }, { passive: true, signal });
   }
 
   // Single source of truth for changing zoom. Called by the mouse wheel, touch
@@ -335,6 +339,7 @@ export class WaterfallRenderer {
   }
 
   destroy(): void {
+    this.listeners.abort();
     const gl = this.gl;
     gl.deleteTexture(this.wfTex);
     gl.deleteTexture(this.lutTex);
