@@ -14,23 +14,25 @@ VALID_FFT_SIZES = {2_048, 4_096, 8_192, 16_384, 32_768}
 HW_RATE_LADDER = (2_400_000, 1_200_000, 960_000, 250_000)
 BASE_RATE = HW_RATE_LADDER[0]
 
-# Keep the residual DIGITAL zoom in this range. When perceived zoom would push
-# the digital factor past the max, we drop to the next narrower hardware rate so
-# the tuner delivers the resolution natively (sharp, cheap) instead of the DSP
-# decimating a huge band. Min 1.0 because we cannot digitally zoom OUT past the
-# captured band.
-#
-# Set at 4.0 so small waterfall zooms (up to 4x, showing 600 kHz) stay purely
-# digital on the 2.4 MHz rate — a single wheel tick shouldn't retune the
-# hardware and collapse the entire band. Only when zooming deeper (5x+) do we
-# step down the hardware rate ladder for sharper resolution and cleaner audio.
+# Zoom is now PURELY DIGITAL on the full 2.4 MHz capture band. Previously
+# zooming past 4x retuned the RTL-SDR to a lower hardware sample rate (1.2 MHz,
+# 960 kHz, 250 kHz). That caused two problems: audio-frame cadence became long
+# (55-262 ms blocks, jittery worklet buffering -> grainy/choppy audio at zoom
+# >= ~4.8x) and every zoom step reconfigured the tuner. Keeping the hardware at
+# 2.4 MHz keeps audio identical at every zoom level; the sliding high-res FFT
+# accumulator already gives genuine resolution growth at deep zoom.
+# Min 1.0 because we cannot digitally zoom OUT past the captured band.
 DIGITAL_ZOOM_MIN = 1.0
-DIGITAL_ZOOM_MAX = 4.0
+DIGITAL_ZOOM_MAX = 64.0
 
 # Demodulation bandwidth presets (Hz) for each mode.
 # Format: {"min": min_hz, "max": max_hz, "default": default_hz, "step": step_hz}
 BANDWIDTH_PRESETS: dict[str, dict[str, int]] = {
-    "wbfm": {"min": 5_000, "max": 250_000, "default": 15_000, "step": 1_000},
+    # WBFM audio is limited by the ±95 kHz pre-demod channel filter, so the
+    # audio lowpass cannot usefully exceed ~15 kHz (stereo pilot/subcarriers
+    # are intentionally dropped). Keeping max at 15 kHz makes the slider match
+    # what the DSP actually does.
+    "wbfm": {"min": 5_000, "max": 15_000, "default": 15_000, "step": 1_000},
     "am":   {"min": 1_000, "max": 20_000,  "default": 5_000,  "step": 500},
     "usb":  {"min": 200,   "max": 8_000,   "default": 3_000,  "step": 100},
     "lsb":  {"min": 200,   "max": 8_000,   "default": 3_000,  "step": 100},
@@ -84,12 +86,10 @@ class RadioConfig:
     fft_size: int = 32_768
     demod_bw: int = 15_000  # demodulation bandwidth in Hz
     squelch: float = -160.0  # squelch threshold in dBFS (-160 = off)
-    rtl_agc: bool = True  # RTL-SDR digital AGC: protects the 8-bit ADC from
-                            # overload at wide RF bandwidths by dynamically
-                            # adjusting the ADC reference level. Keeps the ADC
-                            # out of clipping when the R828D tuner is set to
-                            # 2.4 MHz (wider IF filter → more noise → higher
-                            # peak-to-average power at the ADC input).
+    # RTL-SDR digital AGC boosts the signal by ~15-18 dB; on strong stations
+    # that pushed the ADC hot and made audio grainy. Off by default; users can
+    # enable it for weak signals in Hardware options.
+    rtl_agc: bool = False
     bias_tee: bool = False  # Bias-T enable
     direct_sampling: int = 0  # 0=off, 1=I, 2=Q
 
@@ -195,6 +195,15 @@ class RadioState:
                 # Residual digital zoom on top of whatever hardware rate is now set.
                 self._zoom = digital_zoom_for(self._perceived_zoom, int(self._config.sample_rate))
 
+                # Edge-follow: if zooming in would push the tuned signal out of
+                # the visible window, re-centre the window on it (or move just
+                # enough to keep it visible). With purely digital zoom this is
+                # what makes deep zoom focus on the station being listened to.
+                half_span = 0.5 / max(1.0, self._zoom)
+                tuned_pan = self._offset_to_pan(self._tune_offset_hz)
+                if tuned_pan < self._pan - half_span or tuned_pan > self._pan + half_span:
+                    self._pan = min(1.0 - half_span, max(half_span, tuned_pan))
+
             # Apply pan AFTER any zoom/rate switch so a drag-release pan is never
             # clobbered by the switch's pan reset. pan_hz (absolute) takes
             # precedence over the 0..1 form when both are sent.
@@ -203,11 +212,11 @@ class RadioState:
             elif pan is not None:
                 self._pan = min(1.0, max(0.0, float(pan)))
 
-    # Allowed hardware tuning range (Hz). The RTL-SDR/R820T tunes roughly
-    # 24 MHz - 1.766 GHz; we keep a generous clamp so a drag can scroll the band
-    # without running off into an invalid tune.
-    TUNE_MIN_HZ = 24_000_000
-    TUNE_MAX_HZ = 1_766_000_000
+    # Allowed hardware tuning range (Hz). The RTL-SDR Blog V4 (R828D) covers
+    # ~0.5 MHz - 1.75 GHz (librtlsdr handles the V4 HF/upconverter path below
+    # 28.8 MHz automatically when the Blog V4 is detected).
+    TUNE_MIN_HZ = 500_000
+    TUNE_MAX_HZ = 1_750_000_000
 
     @classmethod
     def _validate_center_freq(cls, center_freq: int) -> None:
@@ -323,15 +332,32 @@ class RadioState:
                 raise ValueError(f"fft_size must be one of: {allowed}")
 
             next_gain = self._config.gain if gain is None else str(gain)
+            if gain is not None:
+                gl = next_gain.lower()
+                if gl in ("auto", "-1"):
+                    # Normalise case and the legacy -1 spelling so downstream
+                    # capture code doesn't fail float("AUTO") and silently keep
+                    # the previous gain.
+                    next_gain = "auto"
+                else:
+                    try:
+                        gv = float(next_gain)
+                    except (TypeError, ValueError):
+                        raise ValueError(f"gain must be 'auto' or dB, got {gain!r}")
+                    if not -10.0 <= gv <= 60.0:
+                        raise ValueError(f"gain {gv} dB out of range (-10..60)")
 
             # Demod bandwidth: if mode changed, auto-select default for new mode.
-            # If explicitly provided, use it (clamped to mode presets).
+            # If explicitly provided, clamp to the new mode's preset range so
+            # the UI slider and DSP can never disagree (single.shared presets).
             if demod_bw is not None:
                 next_bw = int(demod_bw)
             elif mode is not None and mode.lower() != self._config.mode:
                 next_bw = default_bandwidth(next_mode)
             else:
                 next_bw = self._config.demod_bw
+            preset = BANDWIDTH_PRESETS[next_mode]
+            next_bw = max(preset["min"], min(preset["max"], int(next_bw)))
 
             # Squelch threshold: -160 = off, -100...-20 = active range
             next_squelch = self._config.squelch if squelch is None else float(squelch)

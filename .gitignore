@@ -12,6 +12,12 @@ dist/
 # Compiled TypeScript output that strays next to the .ts sources. The real
 # runtime worklet lives in frontend/public/ and is intentionally kept.
 frontend/src/*.js
+# Native Rust DSP + server build artifacts.
+rust_dsp/target/
+rust_server/target/
+backend/germsdr_dsp.dll
+backend/libgermsdr_dsp.so
+backend/libgermsdr_dsp.dylib
 .DS_Store
 *.sigmf-data
 *.sigmf-meta

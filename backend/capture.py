@@ -20,7 +20,8 @@ from typing import Protocol
 #
 # Fix strategy:
 #  1. Pre-load the DLL using the FULL PATH so Windows returns the SAME handle
-#  2. Patch CDLL.__getattr__ to return no-op stubs for missing symbols
+#  2. Scoped find_library patch only (no global CDLL.__getattr__ stub);
+#     missing symbols are handled loudly at call sites via getattr checks
 #  3. Use read_sync() instead of read_async() for V4 driver compatibility
 # ---------------------------------------------------------------------------
 if sys.platform == "win32":
@@ -41,34 +42,12 @@ if sys.platform == "win32":
                 return _rtlsdr_dll_path
         return _orig_find_library(name)
 
+    # Scoped to library discovery only. We deliberately do NOT patch
+    # ctypes.CDLL.__getattr__ globally: a process-wide stub that returns 0
+    # for any missing rtlsdr_* symbol hides real driver errors from every
+    # library in the process. Call sites below use getattr + LOGGER.warning
+    # so a missing symbol fails loudly at the point of use.
     _ctypes_util.find_library = _patched_find_library
-
-    class _DummyCtypesFunc:
-        def __init__(self, name: str):
-            self.name = name
-            self.argtypes = None
-            self.restype = None
-            self.errcheck = None
-            self._warned = False
-
-        def __call__(self, *args, **kwargs):
-            if not self._warned:
-                print(f"WARNING: {self.name} is not available in the loaded librtlsdr DLL "
-                      "(calls will silently return 0)")
-                self._warned = True
-            return 0
-
-    _orig_cdll_getattr = ctypes.CDLL.__getattr__
-
-    def _patched_cdll_getattr(self, name: str):
-        try:
-            return _orig_cdll_getattr(self, name)
-        except AttributeError:
-            if name.startswith("rtlsdr_"):
-                return _DummyCtypesFunc(name)
-            raise
-
-    ctypes.CDLL.__getattr__ = _patched_cdll_getattr
 
     try:
         for dep in ("msvcr100.dll", "pthreadVC2.dll"):
@@ -86,12 +65,15 @@ if sys.platform == "win32":
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT,
         )
         if _h:
-            print(f"SUCCESS: RTL-SDR V4 driver loaded (handle={_h})")
+            logging.getLogger(__name__).info(
+                "RTL-SDR V4 driver pre-loaded (handle=%s)", _h
+            )
         else:
             raise OSError("LoadLibraryExW returned NULL")
     except Exception as _e:
-        print(f"WARNING: Pre-load failed: {_e}")
-        print("Will rely on pyrtlsdr to load the DLL...")
+        logging.getLogger(__name__).warning(
+            "RTL-SDR DLL pre-load failed (%s); relying on pyrtlsdr loader", _e
+        )
 
 import numpy as np
 
@@ -253,6 +235,11 @@ class RtlSdrCaptureSource:
         self._retry_delay: float = 1.0
         self._recovery_mode: bool = False
         self._healthy: bool = False
+        # Device info is cached (populated on the capture thread right after
+        # configure) so HTTP status handlers never touch the live USB handle
+        # concurrently with read_samples().
+        self._device_info_cache: dict[str, object] = {}
+        self._device_info_lock = threading.Lock()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -304,6 +291,7 @@ class RtlSdrCaptureSource:
             except Exception:
                 self._lib = None
             self._configure()
+            self._refresh_device_info()
             LOGGER.info("SDR device re-init succeeded")
             self._retry_delay = 1.0  # Reset backoff on success
             self._recovery_mode = False
@@ -433,9 +421,14 @@ class RtlSdrCaptureSource:
 
     @property
     def device_info(self) -> dict[str, object]:
-        """Return RTL-SDR device info, or empty dict if not available."""
+        """Return cached RTL-SDR device info (never touches the USB handle)."""
+        with self._device_info_lock:
+            return dict(self._device_info_cache)
+
+    def _refresh_device_info(self) -> None:
+        """Query and cache device info. MUST run on the capture thread only."""
         if not self._sdr or not hasattr(self._sdr, "get_tuner_type"):
-            return {}
+            return
         try:
             info: dict[str, object] = {}
             if hasattr(self._sdr, "get_device_usb_strings"):
@@ -455,10 +448,10 @@ class RtlSdrCaptureSource:
                         info["available_gains"] = [g / 10.0 for g in gains_arr[:count]]
                 except Exception:
                     pass
-            return info
+            with self._device_info_lock:
+                self._device_info_cache = info
         except Exception as exc:
             LOGGER.warning("Device info query failed: %s", exc)
-            return {}
 
     def _configure(self) -> None:
         """Push current RadioState to the hardware."""
@@ -487,97 +480,201 @@ class RtlSdrCaptureSource:
         self._apply_bias_tee(config)
         self._apply_direct_sampling(config)
 
+    def _on_samples(self, samples, context=None) -> None:
+        """librtlsdr async callback: push one IQ block into the ring.
+
+        Runs on pyrtlsdr's reader thread; keep it minimal (the heavy DSP runs
+        in the pipeline pump). Using async streaming instead of per-block
+        read_sync avoids a small gap between sync reads that made the RTL
+        stream slightly slower than real time (~1%), slowly draining the
+        browser audio buffer and causing periodic underruns/grain.
+        """
+        try:
+            self._ring.push(np.asarray(samples, dtype=np.complex64))
+        except Exception as exc:
+            LOGGER.warning("IQ ring push failed in async callback: %s", exc)
+
     def _run(self) -> None:
         from rtlsdr import RtlSdr
 
         LOGGER.info("Opening RTL-SDR device...")
-        self._sdr = RtlSdr()
+        # Retry initial open/configure with backoff instead of letting an
+        # unplugged or transiently busy dongle kill the capture thread forever.
+        while not self._stop.is_set():
+            try:
+                self._sdr = RtlSdr()
+                # Get the lib handle to check for missing symbols
+                try:
+                    import rtlsdr.librtlsdr as librtlsdr
 
-        # Get the lib handle to check for missing symbols
-        try:
-            import rtlsdr.librtlsdr as librtlsdr
+                    self._lib = librtlsdr
+                    LOGGER.info(
+                        "librtlsdr handle: id=%s", id(librtlsdr)
+                    )
+                except Exception as exc:
+                    LOGGER.warning("Could not get librtlsdr handle: %s", exc)
+                    self._lib = None
 
-            self._lib = librtlsdr
-            LOGGER.info(
-                "librtlsdr handle: id=%s", id(librtlsdr)
-            )
-        except Exception as exc:
-            LOGGER.warning("Could not get librtlsdr handle: %s", exc)
-            self._lib = None
+                if not self._sdr.dev_p:
+                    raise RuntimeError(
+                        "RTL-SDR opened but dev_p is null. "
+                        "Likely cause: DLL loaded twice (split internal state) or "
+                        "device already open in another process."
+                    )
 
-        if not self._sdr.dev_p:
-            self._sdr.close()
-            raise RuntimeError(
-                "RTL-SDR opened but dev_p is null. "
-                "Likely cause: DLL loaded twice (split internal state) or "
-                "device already open in another process."
-            )
+                self._configure()
+                self._refresh_device_info()
+                self._retry_delay = 1.0
+                break
+            except Exception as exc:
+                LOGGER.error("RTL-SDR open/configure failed: %s", exc)
+                self._healthy = False
+                try:
+                    if self._sdr is not None:
+                        self._sdr.close()
+                except Exception:
+                    pass
+                self._sdr = None
+                self._stop.wait(self._retry_delay)
+                self._retry_delay = min(self._retry_delay * _RETRY_BACKOFF, _MAX_RETRY_DELAY)
 
-        self._configure()
+        if self._stop.is_set() or self._sdr is None:
+            return
+
         self._healthy = True
         last_config = self._state.snapshot()
 
-        # Use read_sync for V4 driver compatibility
+        # Async streaming read: librtlsdr continuously fills its USB transfer
+        # buffers and calls _on_samples for every block, so the delivered IQ
+        # rate matches real time (the old sync read_samples loop added a small
+        # gap per block, ~1% slower than 48 kHz audio -> worklet underruns).
         block_size = self._settings.block_size
 
         LOGGER.info(
-            "Starting capture: sample_rate=%d center_freq=%d block_size=%d",
+            "Starting capture (async): sample_rate=%d center_freq=%d block_size=%d",
             last_config.sample_rate,
             last_config.center_freq,
             block_size,
         )
 
+        def _hw_changed(config) -> bool:
+            # Only hardware-affecting fields trigger a reconfigure; DSP-only
+            # tweaks (mode/bandwidth/squelch) are applied downstream.
+            return (
+                config.sample_rate != last_config.sample_rate
+                or config.center_freq != last_config.center_freq
+                or config.gain != last_config.gain
+                or config.ppm != last_config.ppm
+                or config.rtl_agc != last_config.rtl_agc
+                or config.bias_tee != last_config.bias_tee
+                or config.direct_sampling != last_config.direct_sampling
+            )
+
         try:
             while not self._stop.is_set():
-                # Check for config changes that actually affect the hardware.
-                # Comparing the whole RadioConfig (including mode/demod_bw/
-                # squelch, which are DSP-only and applied downstream in
-                # pipeline.py/dsp.py) would re-push tuner settings and clear
-                # the IQ ring on every unrelated UI tweak (e.g. dragging the
-                # squelch slider), causing a needless audio/waterfall gap.
-                config = self._state.snapshot()
-                hw_changed = (
-                    config.sample_rate != last_config.sample_rate
-                    or config.center_freq != last_config.center_freq
-                    or config.gain != last_config.gain
-                    or config.ppm != last_config.ppm
-                    or config.rtl_agc != last_config.rtl_agc
-                    or config.bias_tee != last_config.bias_tee
-                    or config.direct_sampling != last_config.direct_sampling
-                )
-                if hw_changed:
-                    self._configure()
-                    self._ring.clear()
-                last_config = config
+                reader_errors: list[Exception] = []
 
-                # Read samples synchronously (works with V4 driver)
-                try:
-                    samples = self._sdr.read_samples(block_size)
-                    self._ring.push(np.asarray(samples, dtype=np.complex64))
-                    self._recovery_mode = False
-                except Exception as exc:
-                    LOGGER.error("read_samples failed: %s", exc)
-                    # The device is down for the duration of this retry loop --
-                    # reflect that in `healthy` so pipeline.status["running"]
-                    # doesn't lie to clients about samples actually flowing.
-                    self._healthy = False
-                    # Enter retry loop instead of permanent exit
-                    while not self._stop.is_set():
-                        if self._try_reinit():
-                            self._healthy = True
-                            break
-                        # _try_reinit already waited and backed off
-                    continue  # Resume capture loop after retry
+                def _reader() -> None:
+                    try:
+                        self._sdr.read_samples_async(self._on_samples, block_size)
+                    except Exception as exc:  # noqa: BLE001 - reported below
+                        reader_errors.append(exc)
+
+                reader = threading.Thread(
+                    target=_reader, name="rtl-sdr-reader", daemon=True
+                )
+                reader.start()
+                self._healthy = True
+                self._recovery_mode = False
+                restart = False
+
+                # Monitor config changes while the async reader streams blocks.
+                while not self._stop.is_set() and reader.is_alive():
+                    self._stop.wait(0.05)
+                    if self._stop.is_set():
+                        break
+                    config = self._state.snapshot()
+                    if _hw_changed(config):
+                        LOGGER.info("RTL-SDR hardware config changed; reconfiguring")
+                        try:
+                            self._sdr.cancel_read_async()
+                        except Exception as exc:
+                            LOGGER.warning("cancel_read_async: %s", exc)
+                        reader.join(timeout=2.0)
+                        restart = True
+                        break
 
                 if self._stop.is_set():
+                    try:
+                        self._sdr.cancel_read_async()
+                    except Exception:
+                        pass
+                    reader.join(timeout=2.0)
                     break
 
+                if restart:
+                    if reader.is_alive():
+                        try:
+                            self._sdr.cancel_read_async()
+                        except Exception:
+                            pass
+                        reader.join(timeout=2.0)
+                    try:
+                        self._configure()
+                        self._refresh_device_info()
+                    except Exception as exc:
+                        LOGGER.error("RTL-SDR reconfigure failed: %s", exc)
+                        self._healthy = False
+                        try:
+                            self._sdr.close()
+                        except Exception:
+                            pass
+                        self._sdr = None
+                    else:
+                        last_config = self._state.snapshot()
+                        self._ring.clear()
+                        self._stop.wait(0.02)
+                        continue
+
+                if self._sdr is None:
+                    # Reconfigure failed above: fall through to reopen/backoff.
+                    pass
+                else:
+                    # Reader stopped without us asking (device error).
+                    self._healthy = False
+                    err = reader_errors[0] if reader_errors else None
+                    if err is not None:
+                        LOGGER.error("RTL-SDR async read failed: %s", err)
+                    else:
+                        LOGGER.error("RTL-SDR async reader stopped unexpectedly")
+                    try:
+                        self._sdr.close()
+                    except Exception:
+                        pass
+                    self._sdr = None
+
+                # Reopen with backoff until the device is back or we're stopped.
+                reopened = False
+                while not self._stop.is_set():
+                    if self._try_reinit():
+                        self._healthy = True
+                        last_config = self._state.snapshot()
+                        self._ring.clear()
+                        reopened = True
+                        break
+                if not reopened:
+                    break
+                continue
         except Exception as exc:
             LOGGER.exception("Capture loop error: %s", exc)
         finally:
             self._healthy = False
             try:
                 if self._sdr:
+                    try:
+                        self._sdr.cancel_read_async()
+                    except Exception:
+                        pass
                     self._sdr.close()
             except Exception as exc:
                 LOGGER.warning("Error closing RTL-SDR: %s", exc)

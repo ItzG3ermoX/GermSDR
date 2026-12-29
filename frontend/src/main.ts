@@ -1,7 +1,7 @@
 import './styles.css';
 import { WaterfallRenderer } from './waterfall';
 import { bandsInRange, BAND_COLORS } from './bandplan';
-import { connectAudio, connectWaterfall, AudioClient, WaterfallClient } from './ws-client';
+import { CLIENT_ID, connectAudio, connectWaterfall, AudioClient, WaterfallClient } from './ws-client';
 import {
   formatFrequency,
   gainValue,
@@ -11,6 +11,7 @@ import {
   selectedPalette,
   setMode,
 } from './ui';
+import { binToDb, computeAutoContrast, sliderToZoom, zoomToSlider } from './view-utils';
 
 interface ApiStatus {
   source: string;
@@ -19,6 +20,8 @@ interface ApiStatus {
   dropped_blocks: number;
   waterfall_clients: number;
   audio_clients: number;
+  total_clients?: number;
+  shared_tuner?: boolean;
   config: {
     center_freq: number;
     sample_rate: number;
@@ -38,6 +41,13 @@ interface ApiStatus {
   squelch_open: boolean;
 }
 
+// REST calls carry the same per-page client id as the WebSockets so the server
+// keeps this browser's listening settings (offset/mode/bandwidth/squelch)
+// separate from other connected clients.
+function clientApi(path: string): string {
+  return `${path}?cid=${encodeURIComponent(CLIENT_ID)}`;
+}
+
 const ui = getUi();
 let renderer: WaterfallRenderer | undefined;
 let currentFft = Number(ui.fftSelect.value);
@@ -54,7 +64,11 @@ let lastSeq = 0;
 // zoomed), NOT necessarily the hardware centre.
 let lastCenterFreq = Number(ui.frequencyInput.value);
 let lastSampleRate = 2_400_000;
-let lastBins: Float32Array | null = null;
+// Shared hardware front-end geometry (from /api/status + /api/tune) used to
+// convert a cursor-anchored zoom into an absolute pan fraction.
+let lastHardwareCenter = Number(ui.frequencyInput.value);
+let lastHardwareRate = 2_400_000;
+let lastBins: Uint8Array | null = null;
 
 // Can we pan the current view? Only when zoomed IN (>1x). At 1x the whole
 // captured band fills the screen -- there is no extra texture data to slide
@@ -67,29 +81,7 @@ function canPanView(): boolean {
   return Boolean(renderer) && lastSampleRate > 0 && (renderer!.zoom > 1);
 }
 
-// Simple signal-aware auto contrast. We want the noise floor to sit low but
-// not black, and strong signals to reach near white without clipping.
-function computeAutoContrast(bins: Float32Array): { floor: number; ceiling: number } {
-  let minDb = Infinity;
-  let maxDb = -Infinity;
-  for (let i = 0; i < bins.length; i++) {
-    const v = bins[i];
-    if (v < minDb) minDb = v;
-    if (v > maxDb) maxDb = v;
-  }
-  const span = maxDb - minDb;
-  // Put floor a bit above the absolute noise floor (hides grass) but still show weak signals.
-  // Use ~10-15% of the dynamic range as "lift".
-  const lift = Math.max(5, span * 0.10);
-  let floor = Math.round(minDb + lift);
-  // Ceiling a few dB below the strongest peak so carriers pop without being pure white.
-  let ceiling = Math.round(maxDb - 2.5);
-
-  // Sanity clamp to the slider ranges
-  floor = Math.max(-140, Math.min(floor, -20));
-  ceiling = Math.max(floor + 6, Math.min(ceiling, 0));
-  return { floor, ceiling };
-}
+// Auto contrast + tuned-freq state live in view-utils / below.
 // The absolute frequency we are actually listening to. With click-to-tune the
 // waterfall band does NOT recentre on it -- the demodulator follows it inside
 // the captured band -- so the tuned frequency can sit off-centre on screen.
@@ -102,9 +94,21 @@ let tunedFreq = Number(ui.frequencyInput.value);
 let viewSendTimer: number | undefined;
 interface PendingView { zoom?: number; pan?: number }
 let pendingView: PendingView = {};
-function sendView(zoom: number, pan?: number): void {
+function sendView(zoom: number, pan?: number, anchorX?: number): void {
   pendingView.zoom = zoom;
-  if (pan !== undefined) pendingView.pan = pan;
+  if (pan !== undefined) {
+    pendingView.pan = pan;
+  } else if (anchorX !== undefined && lastHardwareRate > 0) {
+    // Cursor-anchored zoom: keep the frequency under the cursor at the same
+    // screen position. pan is the view centre as a fraction of the captured
+    // hardware band [hardwareCenter ± rate/2].
+    // lastSampleRate is the current frame's slice width (Hz on screen).
+    const anchorFreq = viewCenterFreq() + (anchorX - 0.5) * lastSampleRate;
+    const anchoredPan =
+      0.5 + (anchorFreq - lastHardwareCenter) / lastHardwareRate - (anchorX - 0.5) / zoom;
+    pendingView.pan = Math.min(1, Math.max(0, anchoredPan));
+    if (renderer) renderer.pan = pendingView.pan;
+  }
   if (viewSendTimer) return;  // timer already running, accumulates
   viewSendTimer = window.setTimeout(() => {
     waterfallClient?.setView(pendingView.zoom!, pendingView.pan);
@@ -128,19 +132,7 @@ function ensureRenderer(fftSize: number): WaterfallRenderer {
   return renderer;
 }
 
-// The zoom slider is linear over log2(zoom): position 0 -> 1x, max -> 64x. This
-// matches the mouse wheel's multiplicative steps (1.25x / 0.8x), so dragging
-// the slider and scrolling the wheel feel identical -- and a given physical
-// distance is the same zoom ratio anywhere along the track.
-const ZOOM_SLIDER_MAX = 600; // log2(64) * 100, must match index.html max
-function sliderToZoom(pos: number): number {
-  const frac = pos / ZOOM_SLIDER_MAX; // 0..1
-  return Math.pow(2, frac * Math.log2(WaterfallRenderer.MAX_ZOOM));
-}
-function zoomToSlider(zoom: number): number {
-  const frac = Math.log2(zoom) / Math.log2(WaterfallRenderer.MAX_ZOOM);
-  return Math.round(frac * ZOOM_SLIDER_MAX);
-}
+// Zoom slider mapping lives in view-utils (log2 scale, shared with wheel).
 // Push a zoom value onto the slider + its readout WITHOUT firing setZoom again
 // (the value is already applied). Used by onZoomChange (wheel/pinch).
 function syncZoomSlider(zoom: number): void {
@@ -179,7 +171,13 @@ function snapFreq(hz: number): number {
 
 interface TuneResponse {
   ok: boolean;
-  config: { center_freq: number };
+  config: {
+    center_freq: number;
+    sample_rate: number;
+    mode: string;
+    demod_bw: number;
+    fft_size: number;
+  };
   tuned_freq: number;
   tune_offset: number;
   recentered: boolean;
@@ -208,11 +206,22 @@ async function tune(): Promise<void> {
   ui.frequencyInput.value = String(snapped);
   tunedFreq = snapped; // instant marker update
 
-  const response = await fetch('/api/tune', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  let response: Response;
+  try {
+    response = await fetch(clientApi('/api/tune'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    // Network failure: roll back the optimistic input/marker like a rejected
+    // tune so callers can surface the error.
+    ui.frequencyInput.value = rawInput;
+    tunedFreq = oldTunedFreq;
+    throw new Error(
+      `tune request failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 
   if (!response.ok) {
     // Restore the pre-snap input so the UI never shows a value the
@@ -229,6 +238,8 @@ async function tune(): Promise<void> {
   // tuned frequency, which is what we mark and zoom around.
   const result = (await response.json()) as TuneResponse;
   tunedFreq = result.tuned_freq;
+  lastHardwareCenter = result.config.center_freq;
+  lastHardwareRate = result.config.sample_rate;
 
   // Optimistic update for immediate post-tune clicks: after setting a freq
   // that recentered the hardware + view, use the new tuned point as lastCenter
@@ -251,17 +262,28 @@ async function tune(): Promise<void> {
     waterfallClient?.setView(zoom, 0.5);
   }
 
+  // Use the server's authoritative config for readouts and the bandwidth
+  // slider (the backend clamps demod_bw to the mode preset range).
+  const cfg = result.config;
   ui.freqReadout.textContent = formatFrequency(tunedFreq);
-  ui.modeReadout.textContent = payload.mode.toUpperCase();
-  ui.bwReadout.textContent = `${payload.demod_bw >= 1000 ? (payload.demod_bw / 1000).toFixed(payload.demod_bw % 1000 ? 1 : 0) : payload.demod_bw} ${payload.demod_bw >= 1000 ? 'kHz' : 'Hz'}`;
-  ui.fftReadout.textContent = `${payload.fft_size} FFT`;
-  updateBwSliderPresets(payload.mode);
+  ui.modeReadout.textContent = cfg.mode.toUpperCase();
+  updateBwSliderPresets(cfg.mode);
+  ui.bwSlider.value = String(cfg.demod_bw / 1000);
   updateBwReadout();
+  ui.fftReadout.textContent = `${cfg.fft_size} FFT`;
+}
+
+// Fire-and-forget tune used by sliders/checkboxes: surfaces failures in the
+// status label instead of leaving an unhandled promise rejection.
+function safeTune(): void {
+  void tune().catch((error: unknown) => {
+    ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
+  });
 }
 
 // Bandwidth presets per mode (kHz)
 const BW_PRESETS: Record<string, { min: number; max: number; step: number; default: number }> = {
-  wbfm: { min: 5, max: 250, step: 1, default: 15 },
+  wbfm: { min: 5, max: 15, step: 1, default: 15 },
   am:   { min: 1, max: 20, step: 0.5, default: 5 },
   usb:  { min: 0.2, max: 8, step: 0.1, default: 3 },
   lsb:  { min: 0.2, max: 8, step: 0.1, default: 3 },
@@ -313,11 +335,29 @@ function updateSignalMeter(signalDb: number, squelchOpen: boolean): void {
 }
 
 async function refreshStatus(): Promise<void> {
-  const response = await fetch('/api/status');
+  let response: Response;
+  try {
+    response = await fetch(clientApi('/api/status'));
+  } catch {
+    // Server unreachable / restarting: poll again on the next interval.
+    return;
+  }
   if (!response.ok) return;
-  const status = (await response.json()) as ApiStatus;
+  let status: ApiStatus;
+  try {
+    status = (await response.json()) as ApiStatus;
+  } catch {
+    return;
+  }
   ui.sourceLabel.textContent = status.running ? status.source : 'stopped';
-  ui.clientReadout.textContent = `${status.waterfall_clients + status.audio_clients} clients`;
+  lastHardwareCenter = status.config.center_freq;
+  lastHardwareRate = status.config.sample_rate;
+  const total = status.total_clients ?? status.waterfall_clients + status.audio_clients;
+  const shared = (status.shared_tuner ?? true) && total > 1;
+  ui.clientReadout.textContent = `${total} client${total === 1 ? '' : 's'}${shared ? ' · shared tuner' : ''}`;
+  ui.clientReadout.title = shared
+    ? 'Shared RF front-end (hardware centre/rate/gain); each browser has its own listening controls'
+    : 'Single client';
   ui.dropReadout.textContent = `${status.dropped_blocks} drops`;
   // Keep the local tuned frequency in sync with the server (it's authoritative
   // for the listening point, which may differ from the band centre).
@@ -339,26 +379,35 @@ async function refreshStatus(): Promise<void> {
   ui.fftReadout.textContent = `${status.config.fft_size} FFT`;
   ui.fftSelect.value = String(status.config.fft_size);
   setMode(ui.modeSegments, status.config.mode);
-  ui.gainSlider.value = status.config.gain === 'auto' ? '-1' : status.config.gain;
-  ui.gainOutput.textContent = status.config.gain === '-1' ? 'auto' : status.config.gain;
-  // Bandwidth slider
-  updateBwSliderPresets(status.config.mode);
-  if (bw > 0) {
-    ui.bwSlider.value = String(bw / 1000);
+  // Don't fight a slider the user is currently dragging.
+  if (!isDraggingSlider(ui.gainSlider)) {
+    ui.gainSlider.value = status.config.gain === 'auto' ? '-1' : status.config.gain;
+    ui.gainOutput.textContent = status.config.gain === '-1' || status.config.gain === 'auto' ? 'auto' : status.config.gain;
   }
-  updateBwReadout();
+  // Bandwidth slider
+  if (!isDraggingSlider(ui.bwSlider)) {
+    updateBwSliderPresets(status.config.mode);
+    if (bw > 0) {
+      ui.bwSlider.value = String(bw / 1000);
+    }
+    updateBwReadout();
+  }
   // Squelch slider
   const squelchVal = typeof status.config.squelch === 'number' ? status.config.squelch : -160;
-  ui.squelchSlider.value = String(squelchVal);
-  ui.squelchOutput.textContent = squelchVal <= -150 ? 'off' : `${squelchVal.toFixed(0)} dBFS`;
+  if (!isDraggingSlider(ui.squelchSlider)) {
+    ui.squelchSlider.value = String(squelchVal);
+    ui.squelchOutput.textContent = squelchVal <= -150 ? 'off' : `${squelchVal.toFixed(0)} dBFS`;
+  }
   // Signal strength
   const sigDb = typeof status.signal_strength_db === 'number' ? status.signal_strength_db : -160;
   const sqOpen = status.squelch_open !== false;
   updateSignalMeter(sigDb, sqOpen);
   // PPM
   const ppm = typeof status.config.ppm === 'number' ? status.config.ppm : 0;
-  ui.ppmSlider.value = String(ppm);
-  ui.ppmOutput.textContent = ppm === 0 ? '0' : `${ppm > 0 ? '+' : ''}${ppm}`;
+  if (!isDraggingSlider(ui.ppmSlider)) {
+    ui.ppmSlider.value = String(ppm);
+    ui.ppmOutput.textContent = ppm === 0 ? '0' : `${ppm > 0 ? '+' : ''}${ppm}`;
+  }
   // RTL AGC / Bias-T / Direct sampling
   ui.rtlAgcCheck.checked = !!status.config.rtl_agc;
   ui.biasTeeCheck.checked = !!status.config.bias_tee;
@@ -384,22 +433,31 @@ function updateVolumeOutput(): void {
 waterfallClient = connectWaterfall(
   (frame) => {
     lastSeq = frame.seq;
+    const prevCenter = lastCenterFreq;
+    const prevRate = lastSampleRate;
+    const prevRows = renderer?.rowsWritten ?? 0;
+    const r = ensureRenderer(frame.fftSize);
+    // The visible slice changed (zoom changes the slice sample rate; a
+    // recentre changes its centre): old history rows were recorded at a
+    // different span/dB scale, so wipe them instead of showing stretched
+    // ghost bands / hard seams while they scroll out. Skip centre-based
+    // clearing while a pan drag is active so the waterfall doesn't blank.
+    const rateChanged = prevRate > 0 && Math.abs(frame.sampleRate - prevRate) > 1;
+    const centerChanged =
+      prevRate > 0 && !dragging && !dragSettling && Math.abs(frame.centerFreq - prevCenter) > 1;
+    if (prevRows > 0 && (rateChanged || centerChanged)) {
+      r.clearHistory();
+    }
     lastCenterFreq = frame.centerFreq;
     lastSampleRate = frame.sampleRate;
-    ensureRenderer(frame.fftSize).pushRow(frame.bins);
+    r.pushRow(frame.bins);
     lastBins = frame.bins;
 
-    // Auto contrast: overwrite the manual sliders with signal-aware values.
-    // This makes the waterfall "pop" automatically as you tune/zoom without
-    // having to fiddle floor/ceiling all the time.
-    // IMPORTANT: only update sliders when the user is NOT actively dragging
-    // either slider — fighting a mid-drag position is jarring.
+    // Auto contrast: follow the signal distribution, smoothly (updating the
+    // sliders every row made the whole waterfall flicker as noise stats
+    // wobbled). Only while the user isn't dragging either slider.
     if (ui.autoContrast.checked && !isDraggingSlider(ui.floorSlider) && !isDraggingSlider(ui.ceilingSlider)) {
-      const { floor, ceiling } = computeAutoContrast(frame.bins);
-      ui.floorSlider.value = String(floor);
-      ui.ceilingSlider.value = String(ceiling);
-      ui.floorOutput.textContent = String(floor);
-      ui.ceilingOutput.textContent = String(ceiling);
+      applyAutoContrast(frame.bins, false);
     }
 
     // Keep the live drag shift in sync as re-centred slices arrive.
@@ -453,7 +511,12 @@ function modeBand(mode: string): { lo: number; hi: number } {
     case 'am': return { lo: -bwHz, hi: bwHz };
     case 'usb': return { lo: 0, hi: bwHz || 3_000 };
     case 'lsb': return { lo: -(bwHz || 3_000), hi: 0 };
-    case 'cw': return { lo: -Math.max(50, Math.min(bwHz, 2000)) / 2, hi: Math.max(50, Math.min(bwHz, 2000)) / 2 };
+    case 'cw': {
+      // CW is received as USB with the carrier shifted to a ~700 Hz BFO tone;
+      // the passband runs from the carrier up past the pitch.
+      const cwBw = Math.max(50, Math.min(bwHz || 500, 2000));
+      return { lo: 0, hi: 700 + cwBw / 2 };
+    }
     default: return { lo: -5_000, hi: 5_000 };
   }
 }
@@ -621,7 +684,7 @@ ui.tuneButton.addEventListener('click', () => {
 });
 
 ui.frequencyInput.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') void tune();
+  if (event.key === 'Enter') safeTune();
 });
 
 // Click-to-tune: a click on the waterfall moves the listening point to the
@@ -640,6 +703,7 @@ let mousedownOnCanvas = false; // so we can reliably detect a click that started
 let dragging = false;
 let dragSettling = false;  // true after release until the slice reaches the
                            // committed centre (offset converges to ~0)
+let dragPrevOffset = Number.NaN; // last settling offset (stall detection)
 let dragStartX = 0;
 let dragStartCenter = 0;   // slice centre freq (Hz) at the moment the grab began
 let dragStartRate = 0;     // slice width (Hz) at the moment the grab began
@@ -655,19 +719,55 @@ function refreshDragOffset(): void {
   if (!renderer || lastSampleRate <= 0) return;
   if (!dragging && !dragSettling) return;
   const offset = (lastCenterFreq - dragDesiredCenter) / lastSampleRate;
-  renderer.setDragOffset(offset);
-  if (!dragging && Math.abs(offset) < 0.002) {
-    renderer.setDragOffset(0);
-    dragSettling = false;
+  if (!dragging) {
+    // The backend clamps the view at the captured-band edge while zoomed, so
+    // a drag that overshoots the edge can never reach dragDesiredCenter. If
+    // the delivered slice stops moving (offset unchanged between frames),
+    // accept the clamped slice as final; otherwise the ruler/click mapping
+    // would stay shifted and the edge texture would stay dragged off-screen.
+    const stalled = Number.isFinite(dragPrevOffset)
+      && Math.abs(offset - dragPrevOffset) < 1e-4
+      && Math.abs(offset) >= 0.002;
+    dragPrevOffset = offset;
+    if (Math.abs(offset) < 0.002 || stalled) {
+      dragDesiredCenter = lastCenterFreq;
+      renderer.setDragOffset(0);
+      dragSettling = false;
+      dragPrevOffset = Number.NaN;
+      return;
+    }
   }
+  renderer.setDragOffset(offset);
 }
 
 // A press ARMS a potential drag; the drag only ACTIVATES once the pointer moves
 // past a small threshold (so a click still tunes). This arm-then-activate split
-// avoids depending on a zoom read at the instant of mousedown.
+// avoids depending on a zoom read at the instant of pointerdown.
+// Pointer events unify mouse, touch and pen: a single tap tunes, a single
+// drag pans while zoomed, and multi-touch is left to the pinch-zoom handler.
 let dragArmed = false;
-ui.canvas.addEventListener('mousedown', (event) => {
-  if (event.button !== 0) return;
+const activePointers = new Set<number>();
+let primaryPointerId: number | null = null;
+
+ui.canvas.addEventListener('pointerdown', (event) => {
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  activePointers.add(event.pointerId);
+  if (activePointers.size > 1) {
+    // Second finger: this is a pinch gesture, not a tap/drag. Cancel any
+    // in-progress single-pointer gesture and let WaterfallRenderer handle it.
+    dragArmed = false;
+    mousedownOnCanvas = false;
+    primaryPointerId = null;
+    if (dragging) {
+      dragging = false;
+      dragSettling = false;
+      dragPrevOffset = Number.NaN;
+      renderer?.setDragOffset(0);
+      ui.canvas.style.cursor = '';
+    }
+    return;
+  }
+  primaryPointerId = event.pointerId;
   mousedownOnCanvas = true;
   pressX = event.clientX;
   pressY = event.clientY;
@@ -675,7 +775,8 @@ ui.canvas.addEventListener('mousedown', (event) => {
   dragStartX = event.clientX;
 });
 
-window.addEventListener('mousemove', (event) => {
+window.addEventListener('pointermove', (event) => {
+  if (event.pointerId !== primaryPointerId) return;
   // Activate the drag the first time the pointer moves >4px while armed and
   // zoomed in. (At 1x there's nothing to pan to, so we leave it to tune-click.)
   if (dragArmed && !dragging) {
@@ -683,6 +784,7 @@ window.addEventListener('mousemove', (event) => {
     if (moved > 4 && canPanView()) {
       dragging = true;
       dragSettling = false;
+      dragPrevOffset = Number.NaN;
       dragStartX = pressX;
       dragStartCenter = lastCenterFreq;
       dragStartRate = lastSampleRate;
@@ -729,11 +831,15 @@ window.addEventListener('mousemove', (event) => {
   }
 });
 
-window.addEventListener('mouseup', (event) => {
+window.addEventListener('pointerup', (event) => {
+  activePointers.delete(event.pointerId);
+  if (event.pointerId !== primaryPointerId) return;
+  primaryPointerId = null;
   dragArmed = false;
   if (dragging) {
     dragging = false;
     dragSettling = true; // keep converging the local shift after release
+    dragPrevOffset = Number.NaN;
     ui.canvas.style.cursor = '';
     // Commit the final centre. The local shift is NOT force-cleared here; it
     // converges to zero as re-centred frames arrive (see frame handler), so
@@ -781,10 +887,66 @@ window.addEventListener('mouseup', (event) => {
   });
 });
 
-// Show a grab cursor when hovering the waterfall while zoomed (affordance).
-ui.canvas.addEventListener('mousemove', () => {
-  if (dragging) return;
-  ui.canvas.style.cursor = canPanView() ? 'grab' : '';
+window.addEventListener('pointercancel', (event) => {
+  activePointers.delete(event.pointerId);
+  if (event.pointerId !== primaryPointerId) return;
+  primaryPointerId = null;
+  dragArmed = false;
+  mousedownOnCanvas = false;
+  if (dragging) {
+    dragging = false;
+    dragSettling = false;
+    dragPrevOffset = Number.NaN;
+    renderer?.setDragOffset(0);
+    ui.canvas.style.cursor = '';
+  }
+});
+
+// Hover frequency/dB readout: a thin crosshair and tooltip aligned with the
+// waterfall, band plan and ruler. Uses the same coordinate mapping as clicks,
+// so it stays accurate during zoom, drag-settling and local drag shifts.
+function updateCursorOverlay(event: MouseEvent): void {
+  const rect = ui.canvas.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const x = Math.min(rect.right, Math.max(rect.left, event.clientX));
+  const y = Math.min(rect.bottom, Math.max(rect.top, event.clientY));
+  const x01 = Math.min(1, Math.max(0, (x - rect.left) / rect.width));
+  const freq = canvasXToFreq(x01);
+  let label = formatFrequency(freq);
+  if (lastBins && lastBins.length > 0) {
+    const idx = Math.min(lastBins.length - 1, Math.max(0, Math.floor(x01 * lastBins.length)));
+    label += ` · ${binToDb(lastBins[idx]).toFixed(0)} dB`;
+  }
+  ui.wfCursorFreq.textContent = label;
+
+  const viewport = ui.canvas.parentElement;
+  const vpRect = viewport ? viewport.getBoundingClientRect() : rect;
+  const left = x - vpRect.left;
+  ui.wfCrosshair.style.left = `${left}px`;
+  ui.wfCrosshair.hidden = false;
+  const tipX = Math.min(Math.max(left, 78), Math.max(78, vpRect.width - 78));
+  ui.wfCursorFreq.style.left = `${tipX}px`;
+  ui.wfCursorFreq.style.top = `${Math.max(4, y - vpRect.top - 36)}px`;
+  ui.wfCursorFreq.hidden = false;
+}
+
+function hideCursorOverlay(): void {
+  ui.wfCrosshair.hidden = true;
+  ui.wfCursorFreq.hidden = true;
+}
+
+// Mouse/pen hover only (touch has no hover); also updates the grab cursor.
+ui.canvas.addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch') return;
+  if (!dragging) {
+    ui.canvas.style.cursor = canPanView() ? 'grab' : '';
+    updateCursorOverlay(event);
+  }
+});
+ui.canvas.addEventListener('pointerleave', (event) => {
+  if (event.pointerType === 'touch') return;
+  if (!dragging) ui.canvas.style.cursor = '';
+  hideCursorOverlay();
 });
 
 ui.modeSegments.addEventListener('click', (event) => {
@@ -794,41 +956,70 @@ ui.modeSegments.addEventListener('click', (event) => {
   const newMode = button.dataset.mode ?? 'wbfm';
   const oldMode = selectedMode(ui.modeSegments);
   if (newMode === oldMode) return;
+  const oldBw = Number(ui.bwSlider.value);
+  // Apply the new mode's default bandwidth BEFORE tuning. Otherwise tune()
+  // would send the previous mode's slider value, which the backend clamps to
+  // the new mode's max (e.g. 15 kHz WBFM -> 8 kHz USB) instead of using the
+  // mode default, leaving the slider and DSP disagreeing.
+  const preset = BW_PRESETS[newMode] ?? BW_PRESETS.am;
   setMode(ui.modeSegments, newMode);
-  tune().catch((error: unknown) => {
-    // Revert the button highlight so the UI doesn't lie about what mode
-    // the server is actually using (the status poll will catch up, but
-    // reverting immediately is better UX than a ~1.5 s desync window).
+  updateBwSliderPresets(newMode);
+  ui.bwSlider.value = String(preset.default);
+  updateBwReadout();
+  void tune().catch((error: unknown) => {
+    // Revert the button highlight and bandwidth slider so the UI doesn't lie
+    // about what the server is actually using.
     setMode(ui.modeSegments, oldMode);
+    updateBwSliderPresets(oldMode);
+    ui.bwSlider.value = String(oldBw);
+    updateBwReadout();
     ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
   });
 });
 
+// Quick band buttons (OpenWebRX-style): set frequency + mode/bandwidth default.
+document.querySelectorAll<HTMLButtonElement>('[data-tune-freq]').forEach((button) => {
+  button.addEventListener('click', () => {
+    const freq = Number(button.dataset.tuneFreq);
+    if (!Number.isFinite(freq) || freq <= 0) return;
+    const mode = button.dataset.tuneMode;
+    if (mode) {
+      setMode(ui.modeSegments, mode);
+      updateBwSliderPresets(mode);
+      const preset = BW_PRESETS[mode] ?? BW_PRESETS.am;
+      ui.bwSlider.value = String(preset.default);
+      updateBwReadout();
+    }
+    ui.frequencyInput.value = String(freq);
+    safeTune();
+  });
+});
+
 ui.gainSlider.addEventListener('input', updateRangeOutputs);
-ui.gainSlider.addEventListener('change', () => void tune());
+ui.gainSlider.addEventListener('change', safeTune);
 
 // Bandwidth slider
 ui.bwSlider.addEventListener('input', updateBwReadout);
-ui.bwSlider.addEventListener('change', () => void tune());
+ui.bwSlider.addEventListener('change', safeTune);
 
 // Squelch slider
 ui.squelchSlider.addEventListener('input', () => {
   const v = Number(ui.squelchSlider.value);
   ui.squelchOutput.textContent = v <= -150 ? 'off' : `${v.toFixed(0)} dBFS`;
 });
-ui.squelchSlider.addEventListener('change', () => void tune());
+ui.squelchSlider.addEventListener('change', safeTune);
 
 // PPM slider
 ui.ppmSlider.addEventListener('input', () => {
   const v = Number(ui.ppmSlider.value);
   ui.ppmOutput.textContent = v === 0 ? '0' : `${v > 0 ? '+' : ''}${v}`;
 });
-ui.ppmSlider.addEventListener('change', () => void tune());
+ui.ppmSlider.addEventListener('change', safeTune);
 
 // RTL AGC / Bias-T / Direct sampling
-ui.rtlAgcCheck.addEventListener('change', () => void tune());
-ui.biasTeeCheck.addEventListener('change', () => void tune());
-ui.directSamplingSelect.addEventListener('change', () => void tune());
+ui.rtlAgcCheck.addEventListener('change', safeTune);
+ui.biasTeeCheck.addEventListener('change', safeTune);
+ui.directSamplingSelect.addEventListener('change', safeTune);
 
 // Dragging the zoom slider drives the SAME zoom as the mouse wheel. setZoom
 // applies it, sends the view to the backend and (via onZoomChange) updates the
@@ -845,18 +1036,34 @@ function detectDevice(): void {
   if (/Mobi|Android/i.test(navigator.userAgent)) ui.fftSelect.value = '8192';
 }
 detectDevice();
-ui.fftSelect.addEventListener('change', () => void tune());
+ui.fftSelect.addEventListener('change', safeTune);
 ui.paletteSelect.addEventListener('change', () => renderer?.setColorMap(selectedPalette(ui.paletteSelect)));
 ui.floorSlider.addEventListener('input', updateRangeOutputs);
 ui.ceilingSlider.addEventListener('input', updateRangeOutputs);
 
+// Smoothly tracked auto floor/ceiling (see applyAutoContrast).
+let autoFloor = Number(ui.floorSlider.value);
+let autoCeiling = Number(ui.ceilingSlider.value);
+function applyAutoContrast(bins: Uint8Array, immediate: boolean): void {
+  const target = computeAutoContrast(bins);
+  if (immediate) {
+    autoFloor = target.floor;
+    autoCeiling = target.ceiling;
+  } else {
+    autoFloor += (target.floor - autoFloor) * 0.18;
+    autoCeiling += (target.ceiling - autoCeiling) * 0.18;
+  }
+  const floor = Math.round(autoFloor);
+  const ceiling = Math.max(floor + 6, Math.round(autoCeiling));
+  if (Number(ui.floorSlider.value) !== floor) ui.floorSlider.value = String(floor);
+  if (Number(ui.ceilingSlider.value) !== ceiling) ui.ceilingSlider.value = String(ceiling);
+  ui.floorOutput.textContent = String(floor);
+  ui.ceilingOutput.textContent = String(ceiling);
+}
+
 ui.autoContrast.addEventListener('change', () => {
   if (ui.autoContrast.checked && lastBins) {
-    const { floor, ceiling } = computeAutoContrast(lastBins);
-    ui.floorSlider.value = String(floor);
-    ui.ceilingSlider.value = String(ceiling);
-    ui.floorOutput.textContent = String(floor);
-    ui.ceilingOutput.textContent = String(ceiling);
+    applyAutoContrast(lastBins, true);
   }
 });
 
@@ -927,7 +1134,7 @@ window.addEventListener('keydown', (event) => {
       const raw = ui.snapStep.value.trim();
       let step = raw ? Number(raw) * 1_000_000 : 1000;
       if (!Number.isFinite(step) || step <= 0) step = 1000;
-      const next = Math.round((Number(ui.frequencyInput.value) || 0) + step);
+      const next = Math.min(1_750_000_000, Math.round((Number(ui.frequencyInput.value) || 0) + step));
       ui.frequencyInput.value = String(next);
       void tune().catch((error: unknown) => {
         ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';
@@ -941,7 +1148,7 @@ window.addEventListener('keydown', (event) => {
       const raw = ui.snapStep.value.trim();
       let step = raw ? Number(raw) * 1_000_000 : 1000;
       if (!Number.isFinite(step) || step <= 0) step = 1000;
-      const next = Math.max(1, Math.round((Number(ui.frequencyInput.value) || 0) - step));
+      const next = Math.max(500_000, Math.min(1_750_000_000, Math.round((Number(ui.frequencyInput.value) || 0) - step)));
       ui.frequencyInput.value = String(next);
       void tune().catch((error: unknown) => {
         ui.sourceLabel.textContent = error instanceof Error ? error.message : 'tune failed';

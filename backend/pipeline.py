@@ -9,6 +9,7 @@ import numpy as np
 
 from .capture import CaptureSource, IQRingBuffer, build_capture_source
 from .config import Settings
+from dataclasses import dataclass, field
 import dataclasses
 
 from .dsp import (
@@ -80,6 +81,19 @@ class BroadcastHub:
                     queue.put_nowait(payload)
 
 
+@dataclass
+class ClientSession:
+    """Per-browser listening state (independent of other clients)."""
+
+    offset_hz: float
+    mode: str
+    demod_bw: int
+    squelch: float
+    demod_state: DemodState = field(default_factory=DemodState)
+    signal_strength_db: float = -160.0
+    squelch_open: bool = True
+
+
 class SdrPipeline:
     def __init__(self, settings: Settings):
         initial_config = RadioConfig(
@@ -93,9 +107,18 @@ class SdrPipeline:
         self.state = RadioState(initial_config)
         self.ring = IQRingBuffer(settings.ring_slots, settings.block_size)
         self.waterfall = BroadcastHub(max_queue=2, drop_newest=True)
+        # Legacy audio hub for sockets without a client id; per-client hubs live
+        # in client_audio_hubs keyed by cid so each browser can demodulate its
+        # own frequency/mode/bandwidth/squelch.
         self.audio = BroadcastHub(max_queue=4)
+        self.client_audio_hubs: dict[str, BroadcastHub] = {}
+        self.sessions: dict[str, ClientSession] = {}
+        # Waterfall row pacing runs in its own publisher task so sleeping
+        # between rows at low hardware sample rates never stalls the DSP pump
+        # (which would delay audio frames and cause worklet underruns/grain).
+        self._waterfall_frames: asyncio.Queue[tuple[float, bytes]] = asyncio.Queue(maxsize=64)
+        self._waterfall_task: asyncio.Task[None] | None = None
         self.demod_state = DemodState()
-        self.peak_hold: np.ndarray | None = None
         self.source: CaptureSource = build_capture_source(self.ring, self.state, settings)
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -104,30 +127,123 @@ class SdrPipeline:
         # Signal strength tracking for status / squelch
         self._signal_strength_db: float = -160.0
         self._squelch_open: bool = True
+        # Unique browser/client tracking. One browser opens two sockets
+        # (waterfall + audio) with the same ?cid=... query parameter; the
+        # reference count lets /api/status report distinct clients instead of
+        # socket count (which made a single browser with audio look like two
+        # clients sharing the tuner).
+        self._client_refs: dict[str, int] = {}
+
+    def register_client(self, client_id: str) -> None:
+        self._client_refs[client_id] = self._client_refs.get(client_id, 0) + 1
+
+    def unregister_client(self, client_id: str) -> None:
+        n = self._client_refs.get(client_id, 0) - 1
+        if n > 0:
+            self._client_refs[client_id] = n
+        else:
+            self._client_refs.pop(client_id, None)
+            # Last socket for this browser closed: drop its session. Native
+            # DSP objects are released by DemodState's finalizer/dict cleanup.
+            self.sessions.pop(client_id, None)
+
+    @property
+    def unique_client_count(self) -> int:
+        return len(self._client_refs)
+
+    def get_session(self, cid: str) -> ClientSession:
+        """Return (creating if needed) the listening session for a client."""
+        session = self.sessions.get(cid)
+        if session is None:
+            cfg = self.state.snapshot()
+            session = ClientSession(
+                offset_hz=0.0,
+                mode=cfg.mode,
+                demod_bw=cfg.demod_bw,
+                squelch=cfg.squelch,
+            )
+            self.sessions[cid] = session
+        return session
+
+    def reset_client_offsets(self) -> None:
+        """Called when the shared hardware retunes: every client's band moved."""
+        self.state.set_tune_offset(0.0)
+        for session in self.sessions.values():
+            session.offset_hz = 0.0
+
+    def subscribe_client_audio(self, cid: str) -> tuple[BroadcastHub, asyncio.Queue[bytes | None]]:
+        hub = self.client_audio_hubs.get(cid)
+        if hub is None:
+            hub = BroadcastHub(max_queue=4)
+            self.client_audio_hubs[cid] = hub
+        return hub, hub.subscribe()
+
+    def release_client_audio(
+        self, cid: str, hub: BroadcastHub, queue: asyncio.Queue[bytes | None]
+    ) -> None:
+        hub.unsubscribe(queue)
+        if hub.client_count == 0 and self.client_audio_hubs.get(cid) is hub:
+            self.client_audio_hubs.pop(cid, None)
+            session = self.sessions.get(cid)
+            if session is not None:
+                session.signal_strength_db = -160.0
+                session.squelch_open = True
 
     @property
     def signal_strength_db(self) -> float:
         return self._signal_strength_db
 
-    @property
-    def status(self) -> dict[str, object]:
+    def status_for(self, cid: str | None = None) -> dict[str, object]:
+        from .state import BANDWIDTH_PRESETS
+
         device_info = {}
         if hasattr(self.source, "device_info"):
             device_info = self.source.device_info
+        config = self.state.snapshot()
+        audio_clients = self.audio.client_count + sum(
+            hub.client_count for hub in self.client_audio_hubs.values()
+        )
+        if cid is not None:
+            session = self.get_session(cid)
+            display_config = dataclasses.replace(
+                config,
+                mode=session.mode,
+                demod_bw=session.demod_bw,
+                squelch=session.squelch,
+            )
+            tuned_freq = float(config.center_freq) + session.offset_hz
+            tune_offset = session.offset_hz
+            signal_db = session.signal_strength_db
+            squelch_open = session.squelch_open
+        else:
+            display_config = config
+            tuned_freq = self.state.tuned_freq
+            tune_offset = self.state.tune_offset
+            signal_db = self._signal_strength_db
+            squelch_open = self._squelch_open
         return {
             "source": self.source.name,
             "running": self._running and self.source.healthy,
             "ring_depth": self.ring.depth,
             "dropped_blocks": self.ring.dropped_blocks,
             "waterfall_clients": self.waterfall.client_count,
-            "audio_clients": self.audio.client_count,
-            "config": self.state.snapshot().as_dict(),
-            "tuned_freq": self.state.tuned_freq,
-            "tune_offset": self.state.tune_offset,
-            "signal_strength_db": self._signal_strength_db,
-            "squelch_open": self._squelch_open,
+            "audio_clients": audio_clients,
+            # Shared RF front-end (hardware centre/rate/gain), but each browser
+            # has its own listening frequency/mode/bandwidth/squelch.
+            "shared_tuner": True,
+            "total_clients": self.unique_client_count,
+            "bandwidth_presets": BANDWIDTH_PRESETS,
+            "config": display_config.as_dict(),
+            "tuned_freq": tuned_freq,
+            "tune_offset": tune_offset,
+            "signal_strength_db": signal_db,
+            "squelch_open": squelch_open,
             "device_info": device_info,
         }
+
+    @property
+    def status(self) -> dict[str, object]:
+        return self.status_for(None)
 
     async def start(self) -> None:
         if self._running:
@@ -135,16 +251,29 @@ class SdrPipeline:
         self._running = True
         self.source.start()
         self._task = asyncio.create_task(self._pump(), name="sdr-dsp-pump")
+        self._waterfall_task = asyncio.create_task(
+            self._waterfall_publisher(), name="sdr-waterfall-publisher"
+        )
         LOGGER.info("SDR pipeline started with %s source", self.source.name)
 
     async def stop(self) -> None:
         self._running = False
         self.source.stop()
-        if self._task:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        for task in (self._task, self._waterfall_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._task = None
+        self._waterfall_task = None
+
+    async def _waterfall_publisher(self) -> None:
+        """Publish paced waterfall rows without blocking the audio/DSP pump."""
+        while True:
+            delay, payload = await self._waterfall_frames.get()
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+            self.waterfall.publish(payload)
 
     async def _pump(self) -> None:
         # Target waterfall ROW rate (rows/sec). We hold this CONSTANT regardless of
@@ -166,17 +295,19 @@ class SdrPipeline:
             config = self.state.snapshot()
             offset = self.state.tune_offset
 
-            # Stale-block guard: skip one IQ block whenever any parameter that
-            # affects demodulation changed between pump iterations. The previous
-            # block was captured at the OLD setting, so frequency-shifting /
-            # channelizing / demodulating it at the NEW setting produces garbage
-            # audio for one block (~27-262 ms).
+            # Stale-block guard: skip IQ blocks captured with the OLD hardware
+            # configuration whenever the sample rate or hardware centre freq
+            # changed. Frequency-shifting / channelizing / demodulating an old
+            # block at the NEW rate produces garbage audio for one block
+            # (~27-262 ms).
             #
-            # Guards:
-            #   sample_rate  → phase increment and decimation factors change
-            #   center_freq  → signal of interest moved (hardware retune)
-            #   tune_offset  → click-to-tune moved the listening point within
-            #                   the band (every waterfall click!)
+            # tune_offset is intentionally NOT a stale trigger: an in-band
+            # click-to-tune does not move the hardware band, so queued blocks
+            # are still valid IQ of the same band and can simply be demodulated
+            # at the new offset. Clearing the ring here dropped every queued
+            # audio block on each waterfall click (up to ~260 ms dead air at
+            # the 250 kHz hardware rate); demodulate()'s own mute ramp handles
+            # the filter transient instead.
             #
             # The capture thread calls ring.clear() on hardware changes, but
             # this catches the race where clear() runs after pop().
@@ -185,8 +316,6 @@ class SdrPipeline:
                 if config.sample_rate != last_pump_rate:
                     stale = True
                 elif config.center_freq != last_pump_center:
-                    stale = True
-                elif offset != last_pump_offset:
                     stale = True
             if stale:
                 # A state change can race the capture thread's reconfiguration
@@ -201,26 +330,50 @@ class SdrPipeline:
             last_pump_center = config.center_freq
             last_pump_offset = offset
 
-            if self.audio.client_count:
-                pcm = await asyncio.to_thread(
-                    demodulate,
-                    iq,
-                    config.mode,
-                    sample_rate=config.sample_rate,
-                    audio_rate=self.settings.audio_rate,
-                    # Listen at the clicked offset within the band (0 = centre).
-                    freq_offset_hz=self.state.tune_offset,
-                    bandwidth_hz=config.demod_bw,
-                    squelch_threshold=config.squelch,
-                    state=self.demod_state,
-                )
-                self.audio.publish(np.asarray(pcm, dtype="<f4").tobytes(order="C"))
+            # Audio paths: legacy global hub (sockets without cid) plus one
+            # independent demodulator per client session with an audio socket.
+            legacy_audio = self.audio.client_count > 0
+            client_audio = [
+                (cid, hub)
+                for cid, hub in tuple(self.client_audio_hubs.items())
+                if hub.client_count > 0
+            ]
+            if legacy_audio or client_audio:
+                if legacy_audio:
+                    pcm = await asyncio.to_thread(
+                        demodulate,
+                        iq,
+                        config.mode,
+                        sample_rate=config.sample_rate,
+                        audio_rate=self.settings.audio_rate,
+                        # Listen at the clicked offset within the band (0 = centre).
+                        freq_offset_hz=self.state.tune_offset,
+                        bandwidth_hz=config.demod_bw,
+                        squelch_threshold=config.squelch,
+                        state=self.demod_state,
+                    )
+                    self.audio.publish(np.asarray(pcm, dtype="<f4").tobytes(order="C"))
+                    # When audio is on, power is measured from the channelized IF
+                    # (zoom-independent, reflects only the tuned signal).
+                    self._signal_strength_db = self.demod_state.last_signal_power_db
+                    self._squelch_open = self.demod_state.squelch_open
 
-                # Update signal strength and squelch status from demod state.
-                # When audio is on, power is measured from the channelized IF
-                # (zoom-independent, reflects only the tuned signal).
-                self._signal_strength_db = self.demod_state.last_signal_power_db
-                self._squelch_open = self.demod_state.squelch_open
+                for cid, hub in client_audio:
+                    session = self.get_session(cid)
+                    pcm = await asyncio.to_thread(
+                        demodulate,
+                        iq,
+                        session.mode,
+                        sample_rate=config.sample_rate,
+                        audio_rate=self.settings.audio_rate,
+                        freq_offset_hz=session.offset_hz,
+                        bandwidth_hz=session.demod_bw,
+                        squelch_threshold=session.squelch,
+                        state=session.demod_state,
+                    )
+                    hub.publish(np.asarray(pcm, dtype="<f4").tobytes(order="C"))
+                    session.signal_strength_db = session.demod_state.last_signal_power_db
+                    session.squelch_open = session.demod_state.squelch_open
             elif self.waterfall.client_count:
                 # No active audio path: measure signal power from the raw
                 # capture block. This includes the full captured band, so it
@@ -253,29 +406,33 @@ class SdrPipeline:
                 # finish before the next block is ready (never fall behind).
                 row_interval = (block_seconds * 0.9 / rows) if rows > 1 else 0.0
 
-                for r in range(rows):
-                    if r > 0 and row_interval > 0.0:
-                        await asyncio.sleep(row_interval)
-                    lo = r * win
-                    hi = iq.size if r == rows - 1 else lo + win
-                    chunk = iq[lo:hi]
+                # Batch all row FFTs in ONE worker hop (not N): one to_thread
+                # call instead of up to 16 keeps the default thread pool from
+                # thrashing and preserves accumulator order (sequential in
+                # the worker). Pacing sleeps stay in the event loop.
+                chunks = [
+                    iq[r * win : iq.size if r == rows - 1 else (r + 1) * win]
+                    for r in range(rows)
+                ]
+                fft_size = config.fft_size
+                sr = config.sample_rate
+                cf = config.center_freq
+                demod = self.demod_state
 
-                    bins, slice_center, slice_rate = await asyncio.to_thread(
-                        compute_waterfall_zoom,
-                        chunk,
-                        config.fft_size,
-                        config.sample_rate,
-                        config.center_freq,
-                        zoom=zoom,
-                        pan=pan,
-                    )
+                def _compute_all() -> list[tuple[np.ndarray, float, float]]:
+                    out: list[tuple[np.ndarray, float, float]] = []
+                    for ch in chunks:
+                        out.append(
+                            compute_waterfall_zoom(
+                                ch, fft_size, sr, cf,
+                                zoom=zoom, pan=pan, state=demod,
+                            )
+                        )
+                    return out
 
-                    # Peak-hold update
-                    if self.peak_hold is None or self.peak_hold.size != bins.size:
-                        self.peak_hold = bins.copy()
-                    else:
-                        self.peak_hold = np.maximum(self.peak_hold, bins)
+                computed = await asyncio.to_thread(_compute_all)
 
+                for r, (bins, slice_center, slice_rate) in enumerate(computed):
                     # Header carries the *slice* centre/rate so the client's freq
                     # math (ruler, click-to-tune) describes exactly what's on screen.
                     frame_config = dataclasses.replace(
@@ -283,5 +440,15 @@ class SdrPipeline:
                         center_freq=int(round(slice_center)),
                         sample_rate=int(round(slice_rate)),
                     )
-                    self.waterfall.publish(make_waterfall_frame(self._seq, frame_config, bins))
+                    payload = make_waterfall_frame(self._seq, frame_config, bins)
                     self._seq = (self._seq + 1) & 0xFFFFFFFF
+                    delay = row_interval if r > 0 else 0.0
+                    try:
+                        self._waterfall_frames.put_nowait((delay, payload))
+                    except asyncio.QueueFull:
+                        # Publisher fell behind: drop the oldest pending row so
+                        # the waterfall stays real-time instead of lagging.
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            self._waterfall_frames.get_nowait()
+                        with contextlib.suppress(asyncio.QueueFull):
+                            self._waterfall_frames.put_nowait((delay, payload))

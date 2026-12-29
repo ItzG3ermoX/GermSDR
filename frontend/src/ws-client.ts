@@ -1,8 +1,16 @@
 import { parseWaterfallFrame, WaterfallFrame } from './protocol';
 
+// Stable per-page client id shared by the waterfall and audio sockets, so the
+// server can count one browser as ONE client even though it opens two sockets
+// (waterfall + audio).
+export const CLIENT_ID =
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
 function websocketUrl(path: string): string {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${location.host}${path}`;
+  return `${proto}://${location.host}${path}?cid=${encodeURIComponent(CLIENT_ID)}`;
 }
 
 export interface WaterfallClient {

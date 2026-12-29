@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -13,7 +15,12 @@ from pydantic import BaseModel, Field
 
 from .config import Settings
 from .pipeline import SdrPipeline
-from .state import RadioState
+from .state import (
+    BANDWIDTH_PRESETS,
+    VALID_MODES,
+    RadioState,
+    default_bandwidth,
+)
 
 
 class TuneRequest(BaseModel):
@@ -49,56 +56,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="GermSDR WebSDR", version="1.0.0", lifespan=lifespan)
     app.state.pipeline = pipeline
 
-    @app.get("/api/status")
-    async def status() -> dict[str, object]:
-        return pipeline.status
+    @app.get("/api/health")
+    async def health() -> dict[str, object]:
+        # Liveness/probe: never touches the tuner, safe for load balancers.
+        # Include capture-source health so a dead dongle doesn't report healthy.
+        return {"ok": True, "running": pipeline._running and pipeline.source.healthy}
 
-    @app.post("/api/tune")
-    async def tune(req: TuneRequest) -> dict[str, object]:
-        try:
-            current = pipeline.state.snapshot()
-            recentered = False
-            # Click-to-tune: if the requested frequency falls inside the
-            # captured band we just move the listening point (tune offset) and
-            # leave the hardware centre -- and therefore the waterfall -- exactly
-            # where it is. Only when the target is outside the band (or close
-            # enough to the edge that the demod passband would clip) do we retune
-            # the hardware and recentre. "Recenter only when needed."
-            if req.freq is not None:
-                offset = float(req.freq) - float(current.center_freq)
-                # Keep a guard band so a signal near the very edge still
-                # demodulates cleanly; beyond that, recentre the hardware.
-                edge = 0.45 * float(current.sample_rate)
-                if abs(offset) <= edge:
-                    pipeline.state.set_tune_offset(offset)
-                    config = pipeline.state.update(
-                        center_freq=None,
-                        mode=req.mode,
-                        gain=req.gain,
-                        ppm=req.ppm,
-                        fft_size=req.fft_size,
-                        demod_bw=req.demod_bw,
-                        squelch=req.squelch,
-                        rtl_agc=req.rtl_agc,
-                        bias_tee=req.bias_tee,
-                        direct_sampling=req.direct_sampling,
-                    )
-                else:
-                    # Out of band: retune hardware (resets offset to 0).
-                    config = pipeline.state.update(
-                        center_freq=int(req.freq),
-                        mode=req.mode,
-                        gain=req.gain,
-                        ppm=req.ppm,
-                        fft_size=req.fft_size,
-                        demod_bw=req.demod_bw,
-                        squelch=req.squelch,
-                        rtl_agc=req.rtl_agc,
-                        bias_tee=req.bias_tee,
-                        direct_sampling=req.direct_sampling,
-                    )
-                    recentered = True
-            else:
+    @app.get("/api/status")
+    async def status(cid: str | None = None) -> dict[str, object]:
+        return pipeline.status_for(cid)
+
+    def _tune_legacy(req: TuneRequest) -> dict[str, object]:
+        """Global/shared tune used when no ?cid= is supplied (old clients)."""
+        current = pipeline.state.snapshot()
+        recentered = False
+        # Click-to-tune: if the requested frequency falls inside the captured
+        # band we just move the listening point (tune offset) and leave the
+        # hardware centre -- and therefore the waterfall -- exactly where it
+        # is. Only when the target is outside the band (or close enough to the
+        # edge that the demod passband would clip) do we retune the hardware.
+        if req.freq is not None:
+            offset = float(req.freq) - float(current.center_freq)
+            edge = 0.45 * float(current.sample_rate)
+            if abs(offset) <= edge:
+                pipeline.state.set_tune_offset(offset)
                 config = pipeline.state.update(
                     center_freq=None,
                     mode=req.mode,
@@ -111,8 +92,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     bias_tee=req.bias_tee,
                     direct_sampling=req.direct_sampling,
                 )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            else:
+                config = pipeline.state.update(
+                    center_freq=int(req.freq),
+                    mode=req.mode,
+                    gain=req.gain,
+                    ppm=req.ppm,
+                    fft_size=req.fft_size,
+                    demod_bw=req.demod_bw,
+                    squelch=req.squelch,
+                    rtl_agc=req.rtl_agc,
+                    bias_tee=req.bias_tee,
+                    direct_sampling=req.direct_sampling,
+                )
+                pipeline.reset_client_offsets()
+                recentered = True
+        else:
+            config = pipeline.state.update(
+                center_freq=None,
+                mode=req.mode,
+                gain=req.gain,
+                ppm=req.ppm,
+                fft_size=req.fft_size,
+                demod_bw=req.demod_bw,
+                squelch=req.squelch,
+                rtl_agc=req.rtl_agc,
+                bias_tee=req.bias_tee,
+                direct_sampling=req.direct_sampling,
+            )
         return {
             "ok": True,
             "config": config.as_dict(),
@@ -121,9 +128,86 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "recentered": recentered,
         }
 
+    def _tune_client(cid: str, req: TuneRequest) -> dict[str, object]:
+        """Per-browser tune: listening settings live in the client session;
+        only hardware/control fields (and out-of-band retunes) are global."""
+        current = pipeline.state.snapshot()
+        session = pipeline.get_session(cid)
+        next_mode = req.mode.lower() if req.mode is not None else session.mode
+        if next_mode not in VALID_MODES:
+            allowed = ", ".join(sorted(VALID_MODES))
+            raise ValueError(f"mode must be one of: {allowed}")
+        if req.demod_bw is not None:
+            next_bw = int(req.demod_bw)
+        elif req.mode is not None and next_mode != session.mode:
+            next_bw = default_bandwidth(next_mode)
+        else:
+            next_bw = session.demod_bw
+        preset = BANDWIDTH_PRESETS[next_mode]
+        next_bw = max(preset["min"], min(preset["max"], next_bw))
+        next_squelch = session.squelch if req.squelch is None else float(req.squelch)
+
+        recentered = False
+        new_center: int | None = None
+        new_offset = session.offset_hz
+        if req.freq is not None:
+            offset = float(req.freq) - float(current.center_freq)
+            edge = 0.45 * float(current.sample_rate)
+            if abs(offset) <= edge:
+                half = float(current.sample_rate) / 2.0
+                new_offset = max(-half, min(half, offset))
+            else:
+                new_center = int(req.freq)
+                new_offset = 0.0
+                recentered = True
+
+        # Shared hardware/control fields are validated + stored in RadioState.
+        config = pipeline.state.update(
+            center_freq=new_center,
+            gain=req.gain,
+            ppm=req.ppm,
+            fft_size=req.fft_size,
+            rtl_agc=req.rtl_agc,
+            bias_tee=req.bias_tee,
+            direct_sampling=req.direct_sampling,
+        )
+        if recentered:
+            # Hardware centre moved for everyone: every client's band moved.
+            pipeline.reset_client_offsets()
+            new_offset = 0.0
+
+        session.mode = next_mode
+        session.demod_bw = next_bw
+        session.squelch = next_squelch
+        session.offset_hz = new_offset
+        display_config = dataclasses.replace(
+            config,
+            mode=session.mode,
+            demod_bw=session.demod_bw,
+            squelch=session.squelch,
+        )
+        return {
+            "ok": True,
+            "config": display_config.as_dict(),
+            "tuned_freq": float(config.center_freq) + session.offset_hz,
+            "tune_offset": session.offset_hz,
+            "recentered": recentered,
+        }
+
+    @app.post("/api/tune")
+    async def tune(req: TuneRequest, cid: str | None = None) -> dict[str, object]:
+        try:
+            if cid is None:
+                return _tune_legacy(req)
+            return _tune_client(cid, req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.websocket("/ws/waterfall")
     async def ws_waterfall(ws: WebSocket) -> None:
         await ws.accept()
+        client_key = ws.query_params.get("cid") or uuid4().hex
+        pipeline.register_client(client_key)
         queue = pipeline.waterfall.subscribe()
 
         async def receive_view() -> None:
@@ -133,12 +217,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 while True:
                     msg = await ws.receive_json()
+                    # Ignore malformed/non-object messages (JSON arrays,
+                    # strings, etc.) instead of crashing the listener task.
+                    if not isinstance(msg, dict):
+                        continue
+                    before_center = pipeline.state.snapshot().center_freq
                     pipeline.state.set_view(
                         zoom=msg.get("zoom"),
                         pan=msg.get("pan"),
                         pan_hz=msg.get("pan_hz"),
                     )
-            except (WebSocketDisconnect, KeyError, ValueError, TypeError):
+                    if pipeline.state.snapshot().center_freq != before_center:
+                        pipeline.reset_client_offsets()
+            except (WebSocketDisconnect, RuntimeError, KeyError, ValueError, TypeError, AttributeError):
                 pass
 
         receiver = asyncio.create_task(receive_view())
@@ -173,17 +264,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with contextlib.suppress(asyncio.CancelledError):
                 await receiver
             pipeline.waterfall.unsubscribe(queue)
+            pipeline.unregister_client(client_key)
 
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket) -> None:
         await ws.accept()
-        queue = pipeline.audio.subscribe()
+        cid = ws.query_params.get("cid")
+        client_key = cid or uuid4().hex
+        pipeline.register_client(client_key)
+        if cid is not None:
+            hub, queue = pipeline.subscribe_client_audio(cid)
+        else:
+            hub, queue = None, pipeline.audio.subscribe()
 
         async def wait_for_disconnect() -> None:
             try:
                 while True:
                     await ws.receive()
-            except WebSocketDisconnect:
+            except (WebSocketDisconnect, RuntimeError):
+                # Starlette raises RuntimeError if receive() is called after a
+                # disconnect message; treat it as a clean disconnect so the
+                # finally block below still unsubscribes/unregisters.
                 return
 
         disconnect = asyncio.create_task(wait_for_disconnect())
@@ -211,9 +312,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pass
         finally:
             disconnect.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(asyncio.CancelledError, RuntimeError):
                 await disconnect
-            pipeline.audio.unsubscribe(queue)
+            if cid is not None and hub is not None:
+                pipeline.release_client_audio(cid, hub, queue)
+            else:
+                pipeline.audio.unsubscribe(queue)
+            pipeline.unregister_client(client_key)
 
     frontend = Path(settings.frontend_dist)
     if frontend.exists():

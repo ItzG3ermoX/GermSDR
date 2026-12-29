@@ -11,24 +11,32 @@ from backend.dsp import (
     demodulate,
     demodulate_wbfm,
 )
-from backend.protocol import HEADER_SIZE, make_waterfall_frame, parse_waterfall_header
+from backend.protocol import (
+    HEADER_SIZE,
+    decode_bins,
+    encode_bins,
+    make_waterfall_frame,
+    parse_waterfall_header,
+)
 from backend.state import RadioConfig, RadioState
 
 
 class DspProtocolTests(unittest.TestCase):
-    def test_waterfall_frame_has_aligned_payload(self):
+    def test_waterfall_frame_has_uint8_payload(self):
         config = RadioConfig(center_freq=100_800_000, sample_rate=2_400_000, gain="auto")
         bins = np.linspace(-120, -20, 1024, dtype=np.float32)
 
         frame = make_waterfall_frame(42, config, bins)
         header = parse_waterfall_header(frame)
-        payload = np.frombuffer(frame, dtype="<f4", offset=HEADER_SIZE)
+        payload = np.frombuffer(frame, dtype=np.uint8, offset=HEADER_SIZE)
+        decoded = decode_bins(payload)
 
         self.assertEqual(HEADER_SIZE, 20)
-        self.assertEqual(HEADER_SIZE % 4, 0)
+        self.assertEqual(len(frame), HEADER_SIZE + 1024)
         self.assertEqual(header.seq, 42)
         self.assertEqual(header.fft_size, 1024)
-        self.assertTrue(np.allclose(payload, bins))
+        # uint8 encoding quantises to ~0.78 dB steps; round-trip error <= half step.
+        self.assertLess(float(np.max(np.abs(decoded - bins))), 0.5 * 200.0 / 255.0 + 1e-3)
 
     def test_compute_waterfall_returns_finite_bins(self):
         n = np.arange(8192)
@@ -241,29 +249,24 @@ class DspProtocolTests(unittest.TestCase):
         # Window slid right to keep 0.75 just inside (0.75 - 0.9*0.125).
         self.assertAlmostEqual(pan, 0.6375, places=3)
 
-    def test_hw_rate_ladder_steps_down_with_zoom(self):
-        # Deeper perceived zoom must select a narrower native hardware rate, and
-        # the residual digital zoom must stay within the modest cap (so the DSP
-        # never decimates a huge band -> no lag).
+    def test_zoom_is_pure_digital_on_base_rate(self):
+        # All zoom levels stay on the full 2.4 MHz hardware rate (no tuner rate
+        # switching, which caused long/jittery audio blocks at zoom >= ~4.8x).
+        # The residual digital zoom equals the perceived zoom.
         from backend.state import (
-            hw_rate_for_zoom, digital_zoom_for, HW_RATE_LADDER, DIGITAL_ZOOM_MAX,
+            hw_rate_for_zoom, digital_zoom_for, HW_RATE_LADDER,
         )
         rates = [hw_rate_for_zoom(z) for z in (1, 4, 8, 16, 32, 64)]
-        # Monotonically non-increasing as zoom grows.
-        self.assertEqual(rates, sorted(rates, reverse=True))
-        self.assertEqual(hw_rate_for_zoom(1), HW_RATE_LADDER[0])
-        self.assertEqual(hw_rate_for_zoom(64), HW_RATE_LADDER[-1])
+        self.assertEqual(rates, [HW_RATE_LADDER[0]] * len(rates))
         for z in (1, 2, 4, 5, 8, 16, 32, 64):
             r = hw_rate_for_zoom(z)
-            self.assertGreaterEqual(digital_zoom_for(z, r), 1.0)
-            # 64x on the narrowest rate is the only case allowed past the cap.
-            if z < 48:
-                self.assertLessEqual(digital_zoom_for(z, r), DIGITAL_ZOOM_MAX + 1e-6)
+            self.assertEqual(r, HW_RATE_LADDER[0])
+            self.assertAlmostEqual(digital_zoom_for(z, r), float(z))
 
-    def test_zoom_in_retunes_hardware_and_keeps_span_continuous(self):
-        # Zooming in past a threshold retunes the tuner to a narrower rate centred
-        # on the listened-to signal, resets the offset, and the visible span
-        # (BASE_RATE/zoom) stays continuous (no jump) across the switch.
+    def test_zoom_in_keeps_hardware_rate_and_span_continuous(self):
+        # Zooming deep must NOT retune the hardware or reset the listening
+        # offset; the visible span grows purely digitally and stays centred on
+        # the tuned signal when it would otherwise leave the window.
         from backend.state import BASE_RATE
         state = RadioState(
             RadioConfig(center_freq=100_000_000, sample_rate=2_400_000, gain="auto")
@@ -273,21 +276,23 @@ class DspProtocolTests(unittest.TestCase):
         tuned_before = state.tuned_freq
         state.set_view(zoom=16.0)
         cfg = state.snapshot()
-        # Hardware dropped to a narrow native rate, centred on the tuned signal.
-        self.assertLess(cfg.sample_rate, 2_400_000)
-        self.assertEqual(cfg.center_freq, round(tuned_before))
-        self.assertEqual(state.tune_offset, 0.0)
+        self.assertEqual(cfg.sample_rate, 2_400_000)
+        self.assertEqual(cfg.center_freq, 100_000_000)
+        self.assertEqual(state.tuned_freq, tuned_before)
         # Visible span matches the perceived zoom relative to the base rate.
-        digital_zoom, _pan = state.view
+        digital_zoom, pan = state.view
+        self.assertAlmostEqual(digital_zoom, 16.0)
         visible_span = cfg.sample_rate / digital_zoom
         self.assertAlmostEqual(visible_span, BASE_RATE / 16.0, delta=1.0)
+        # Window followed the tuned point (0.5333) so it stays visible.
+        self.assertAlmostEqual(pan, 0.5 + 80_000 / 2_400_000, places=3)
 
-    def test_zoom_back_out_restores_base_rate(self):
+    def test_zoom_back_out_restores_span(self):
         state = RadioState(
             RadioConfig(center_freq=100_000_000, sample_rate=2_400_000, gain="auto")
         )
         state.set_view(zoom=32.0)
-        self.assertLess(state.snapshot().sample_rate, 2_400_000)
+        self.assertEqual(state.snapshot().sample_rate, 2_400_000)
         state.set_view(zoom=1.0)
         self.assertEqual(state.snapshot().sample_rate, 2_400_000)
         digital_zoom, _pan = state.view

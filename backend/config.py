@@ -33,7 +33,9 @@ def _env_float(name: str, default: float) -> float:
 class Settings:
     sample_rate: int = 2_400_000
     center_freq: int = 100_800_000
-    gain: str = "auto"
+    # 30 dB manual is a clean default for the RTL-SDR Blog V4: auto gain on
+    # strong FM stations can drive the 8-bit ADC into clipping/grainy audio.
+    gain: str = "30"
     ppm: float = 0.0
     fft_size: int = 32_768
     block_size: int = 65_536
@@ -56,6 +58,10 @@ class Settings:
         for name, value in positive_fields.items():
             if value <= 0:
                 raise ValueError(f"{name} must be greater than zero")
+        if self.fft_size not in (2_048, 4_096, 8_192, 16_384, 32_768):
+            raise ValueError(
+                "fft_size must be one of: 2048, 4096, 8192, 16384, 32768"
+            )
         if self.audio_rate != 48_000:
             raise ValueError("audio_rate must be 48000 Hz")
         if not 1 <= self.port <= 65_535:

@@ -7,6 +7,14 @@ import numpy as np
 from scipy.signal import firwin, lfilter, lfilter_zi, resample_poly
 from math import gcd
 
+from . import native as _native
+
+# Native Rust kernels (FFT spectrum, FIR filters, multistage decimator) are
+# used when the rust_dsp library is built/loadable; otherwise everything falls
+# back to the pure NumPy/SciPy implementation. Tests flip _USE_NATIVE to check
+# parity between the two paths.
+_USE_NATIVE = bool(_native.AVAILABLE)
+
 # The base capture rate that perceived zoom is measured against. Kept in sync
 # with state.BASE_RATE — duplicated here to avoid a circular-ish import web.
 _BASE_RATE = 2_400_000
@@ -52,11 +60,15 @@ class DemodState:
         # Mute ramp counter (samples remaining)
         "_mute_ramp",
         # Squelch state
-        "_squelch_open",
+        "_squelch_open", "_squelch_last",
         # Latest measured signal powers (dBFS)
         "_last_signal_power_db", "_last_if_power_db",
         # Rate/offset change detection
         "_last_demod_rate", "_last_tune_offset",
+        # Native (Rust) filter/decimator state objects
+        "_native_decim", "_native_fir_complex", "_native_fir_real",
+        # Native full demod chain (used when _USE_NATIVE is enabled)
+        "_native_chain", "_native_chain_key",
     )
 
     def __init__(self) -> None:
@@ -64,17 +76,37 @@ class DemodState:
 
     def reset_all(self) -> None:
         """Reset ALL DSP state. Call when capture sample rate changes."""
+        # Release native filter/decimator state objects before clearing them.
+        for attr in ("_native_decim", "_native_fir_complex", "_native_fir_real"):
+            existing = getattr(self, attr, None)
+            if existing:
+                for obj in existing.values():
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+        existing_chain = getattr(self, "_native_chain", None)
+        if existing_chain is not None:
+            try:
+                existing_chain.close()
+            except Exception:
+                pass
+        self._native_chain: object | None = None
+        self._native_chain_key: tuple[int, int, int, int] | None = None
+        self._native_decim: dict[int, object] = {}
+        self._native_fir_complex: dict[bytes, object] = {}
+        self._native_fir_real: dict[bytes, object] = {}
         # Waterfall zoom accumulator — key is (hw_rate, up, down, slice_center)
         self._zoom_accum: np.ndarray = np.empty(0, dtype=np.complex64)
         self._zoom_accum_key: tuple[int, ...] | None = None
         self._zoom_last_bins: np.ndarray | None = None
         # FM discriminator
         self._fm_last: complex = 0j
-        # Filter histories
-        self._filter_state: dict[int, np.ndarray] = {}
+        # Filter histories (keyed by filter tap bytes — see _taps_key)
+        self._filter_state: dict[bytes, np.ndarray] = {}
         self._channel_state: dict[tuple[int, int, int], np.ndarray] = {}
         self._channel_phase: dict[tuple[int, int, int], int] = {}
-        self._pre_demod_state: dict[tuple[int, ...], np.ndarray] = {}
+        self._pre_demod_state: dict[bytes, np.ndarray] = {}
         # AGC
         self._agc_level: float = 1e-3
         self._agc_gain: float = 1.0
@@ -91,6 +123,8 @@ class DemodState:
         self._mute_ramp: int = 0
         # Squelch
         self._squelch_open: bool = True
+        # Last squelch output level (for click-free close/open cross-fades).
+        self._squelch_last: float = 0.0
         # Signal power
         self._last_signal_power_db: float = -160.0
         self._last_if_power_db: float = -160.0
@@ -135,6 +169,11 @@ def compute_waterfall(
 ) -> np.ndarray:
     """Return fft_size float32 bins in dBFS, DC-centred."""
     samples = np.asarray(iq, dtype=np.complex64)
+    if _USE_NATIVE:
+        win_len = samples.size if 0 < samples.size < fft_size else fft_size
+        win = _window(win_len, window)
+        norm = float(np.sum(win))
+        return _native.spectrum_db(samples, win, norm, fft_size)
     if samples.size and samples.size < fft_size:
         # Zoomed slice: fewer real samples than fft_size. Window only the
         # populated region and normalise by that window's coherent gain
@@ -231,6 +270,14 @@ def compute_waterfall_zoom(
     # different captured bands.
     accum_key = (int(sample_rate), up, down, int(round(slice_center)))
     bins = _accumulate_and_transform(narrowed, target_nfft, fft_size, accum_key, window, state=state)
+    # Compensate PSD per-bin level for the narrower resolution bandwidth: as
+    # zoom increases, bin width shrinks by ~zoom so the noise floor per bin
+    # drops by ~10*log10(zoom) dB. Adding that back keeps the noise floor
+    # (and auto-contrast) visually consistent at every zoom level, while
+    # narrow coherent carriers naturally get brighter/sharper.
+    zoom_db = float(10.0 * np.log10(max(1.0, perceived_zoom)))
+    if zoom_db:
+        bins = (bins + np.float32(zoom_db)).astype(np.float32)
     return bins, slice_center, float(slice_rate)
 
 
@@ -323,37 +370,54 @@ def _hi_res_bins(
 
     if force_nfft is not None:
         nfft = int(force_nfft)
+    else:
+        # Largest power-of-two FFT that fits the data -> clean full-resolution
+        # transform without zero-pad interpolation artefacts.
+        nfft = 1 << int(np.floor(np.log2(max(1, n))))
+        nfft = max(16, nfft)
+
+    win = _window(nfft, window)
+    norm = float(np.sum(win))
+    if _USE_NATIVE:
+        power_db = _native.spectrum_db(samples, win, norm, nfft)
+    else:
         if n < nfft:
             seg = np.zeros(nfft, dtype=np.complex64)
             seg[:n] = samples
         else:
             seg = samples[:nfft]
-    else:
-        # Largest power-of-two FFT that fits the data -> clean full-resolution
-        # transform without zero-pad interpolation artefacts.
-        nfft = 1 << int(np.floor(np.log2(n)))
-        nfft = max(256, nfft)
-        seg = samples[:nfft]
+        spectrum = np.fft.fftshift(np.fft.fft(seg * win, nfft))
+        power_db = (20.0 * np.log10(np.abs(spectrum) / max(norm, 1e-9) + 1e-12)).astype(np.float32)
 
-    win = _window(nfft, window)
-    norm = float(np.sum(win))
-    spectrum = np.fft.fftshift(np.fft.fft(seg * win, nfft))
-    power_db = (20.0 * np.log10(np.abs(spectrum) / max(norm, 1e-9) + 1e-12)).astype(np.float32)
+    # Early accumulator fill uses a shorter FFT whose bins are wider than the
+    # final display bins; upsampling those bins directly made the first rows
+    # after a zoom look white-hot. Convert to display-bin noise bandwidth.
+    if nfft < out_size:
+        power_db = (power_db + np.float32(10.0 * np.log10(nfft / out_size))).astype(np.float32)
 
+    return _map_spectrum(power_db, nfft, out_size)
+
+
+def _map_spectrum(power_db: np.ndarray, nfft: int, out_size: int) -> np.ndarray:
+    """Map an nfft-bin dB spectrum onto out_size display bins."""
     if nfft == out_size:
         return power_db
-    # Downscale: peak-preserving reduction using vectorised group-reduce.
-    # Build a group index of size nfft so group[j] = the output bin index
-    # that input bin j maps to. Then np.maximum.at reduces each group to
-    # a single max value in a single C-level pass (no Python loop).
-    idx = np.linspace(0, nfft, out_size + 1).astype(np.int64)
-    idx[-1] = min(idx[-1], nfft)
-    group = np.zeros(nfft, dtype=np.int32)
-    group[idx[1:-1]] = 1
-    group = np.cumsum(group, dtype=np.int32)
-    out = np.full(out_size, -160.0, dtype=np.float32)
-    np.maximum.at(out, group, power_db)
-    return out
+
+    if nfft > out_size:
+        # Downscale: peak-preserving reduction using vectorised group-reduce.
+        # Each input bin j maps to output bin j * out_size // nfft; with
+        # nfft > out_size every output bin is covered by at least one input.
+        group = (np.arange(nfft, dtype=np.int64) * out_size // nfft)
+        out = np.full(out_size, -160.0, dtype=np.float32)
+        np.maximum.at(out, group, power_db)
+        return out
+
+    # Upscale (early accumulator fill: nfft < display width). Repeat the
+    # nearest FFT bin for each display bin. The old linspace-group mapping
+    # collapsed duplicate indices and left most display bins at the -160
+    # floor, producing sparse/blank waterfall columns while filling.
+    src = (np.arange(out_size, dtype=np.int64) * nfft // out_size)
+    return power_db[src].astype(np.float32)
 
 
 @lru_cache(maxsize=64)
@@ -364,6 +428,18 @@ def _decim_lowpass(decim_stage: int, taps: int) -> np.ndarray:
     stopband (low aliasing) and the tap count gives a tight transition."""
     cutoff = min(0.95, 0.85 / decim_stage)
     return firwin(taps, cutoff, window="blackman").astype(np.float32)
+
+
+def _decim_stages(decim: int) -> list[tuple[int, np.ndarray]]:
+    """Factor a decimation into stages (smallest factor first) with FIR taps."""
+    stages: list[tuple[int, np.ndarray]] = []
+    remaining = int(decim)
+    while remaining > 1:
+        step = next((f for f in (2, 3, 4, 5, 6, 7, 8) if remaining % f == 0), remaining)
+        taps = min(513, 64 * step) | 1
+        stages.append((step, _decim_lowpass(step, taps)))
+        remaining //= step
+    return stages
 
 
 def _decimate_complex_stateful(iq: np.ndarray, decim: int, state: DemodState = _default_state) -> np.ndarray:
@@ -387,8 +463,21 @@ def _decimate_complex_stateful(iq: np.ndarray, decim: int, state: DemodState = _
     decimation practice, and it cuts total multiply-adds roughly in half for
     decim=8 (three cheap 2x stages instead of one big 8x stage).
     """
+    decim = int(decim)
+    if decim <= 1:
+        return np.asarray(iq, dtype=np.complex64)
+    if _USE_NATIVE:
+        # Native path: stage filters + history/phase live in Rust, and only
+        # the FIR outputs that survive decimation are computed.
+        native_dec = state._native_decim.get(decim)
+        if native_dec is None:
+            native_dec = _native.NativeDecimator(_decim_stages(decim))
+            state._native_decim[decim] = native_dec
+        samples = np.asarray(iq, dtype=np.complex64)
+        max_out = samples.size // decim + decim + 16
+        return native_dec.process(samples, max_out)
     work = np.asarray(iq, dtype=np.complex64)
-    remaining = int(decim)
+    remaining = decim
     stage_index = 0
     while remaining > 1:
         step = next((f for f in (2, 3, 4, 5, 6, 7, 8) if remaining % f == 0), remaining)
@@ -441,14 +530,32 @@ def _channelize(
 
 
 
+def _taps_key(taps: np.ndarray) -> bytes:
+    """Stable dict key for an FIR tap array.
+
+    ``id(taps)`` is not stable: CPython reuses ids after garbage collection,
+    so two different filters can collide and share stale ``lfilter`` state
+    (clicks / wrong filtering). The raw bytes are stable for identical
+    filters and unique across different ones. ``_lowpass`` is ``lru_cache``d
+    so this costs one small copy per block versus the FIR itself.
+    """
+    return np.ascontiguousarray(taps).tobytes()
+
+
 def _filter_complex_stateful(taps: np.ndarray, data: np.ndarray, state: DemodState = _default_state) -> np.ndarray:
     """Apply a real FIR filter to complex IQ with state continuity across blocks.
 
     The same real FIR is applied to I and Q independently by lfilter (scipy
     handles complex input with real coefficients natively). State is keyed by
-    (taps_id,) and carried across blocks so there is no click at boundaries.
+    filter content and carried across blocks so there is no click at boundaries.
     """
-    key = (id(taps),)
+    key = _taps_key(taps)
+    if _USE_NATIVE:
+        fir = state._native_fir_complex.get(key)
+        if fir is None:
+            fir = _native.NativeFirComplex(taps)
+            state._native_fir_complex[key] = fir
+        return fir.process(data)
     zi = state._pre_demod_state.get(key)
     if zi is None or zi.size != taps.size - 1:
         zi = np.zeros(taps.size - 1, dtype=np.complex64)
@@ -491,7 +598,17 @@ def _fm_demod(iq: np.ndarray, state: DemodState = _default_state) -> np.ndarray:
 
 
 def _lfilter_stateful(taps: np.ndarray, data: np.ndarray, state: DemodState = _default_state) -> np.ndarray:
-    key = id(taps)
+    key = _taps_key(taps)
+    if _USE_NATIVE:
+        fir = state._native_fir_real.get(key)
+        if fir is None:
+            # Seed the delay line with the first sample: equivalent to
+            # lfilter_zi(taps) * data[0] for unity-DC-gain FIR lowpasses,
+            # avoiding a start-up step transient.
+            init = float(data[0]) if data.size else 0.0
+            fir = _native.NativeFirReal(taps, init)
+            state._native_fir_real[key] = fir
+        return fir.process(data)
     zi = state._filter_state.get(key)
     if zi is None:
         zi = lfilter_zi(taps, [1.0]).astype(np.float32) * (data[0] if data.size else 0.0)
@@ -512,6 +629,20 @@ def _resample_factors(sample_rate: int, audio_rate: int):
     """Return (up, down) coprime factors for resample_poly."""
     g = gcd(audio_rate, sample_rate)
     return audio_rate // g, sample_rate // g
+
+
+@lru_cache(maxsize=16)
+def _resample_taps(up: int, down: int) -> np.ndarray:
+    """Kaiser-windowed anti-alias FIR for the native polyphase resampler.
+
+    Designed at the upsampled rate with cutoff 1/max(up, down) (normalised to
+    Nyquist) and gain ``up`` so zero-insertion gain loss is compensated.
+    """
+    half = 10 * max(up, down)
+    numtaps = 2 * half + 1
+    cutoff = 1.0 / float(max(up, down))
+    taps = firwin(numtaps, cutoff, window=("kaiser", 8.0)).astype(np.float32)
+    return (taps * np.float32(up)).astype(np.float32)
 
 
 def _agc(audio: np.ndarray, target: float = 0.3, smoothing: float = 0.2, state: DemodState = _default_state) -> np.ndarray:
@@ -622,6 +753,10 @@ def _deemphasis(audio: np.ndarray, audio_rate: int, tau_us: float = 50.0, state:
 # lowpass (applied after channelization) rejects adjacent channels before the
 # non-linear FM discriminator gets them.
 WBFM_IF_RATE = 300_000
+
+# CW is demodulated as USB with the carrier shifted to this audio pitch (BFO)
+# so a zero-beaten carrier produces an audible ~700 Hz tone instead of DC.
+CW_PITCH_HZ = 700.0
 
 
 def demodulate_wbfm(
@@ -771,7 +906,7 @@ def demodulate_ssb(
     if sideband.lower() == "lsb":
         samples = np.conj(samples)
     taps = _lowpass(if_rate, bandwidth_hz, taps=255)
-    key = id(taps)
+    key = _taps_key(taps)
     zi = state._filter_state.get(key)
     if zi is None or zi.shape != (len(taps) - 1,):
         zi = np.zeros(len(taps) - 1, dtype=np.complex64)
@@ -796,6 +931,12 @@ def _frequency_shift(iq: np.ndarray, freq_offset_hz: float, sample_rate: int, st
     a retune doesn't carry a stale phase.
     """
     if freq_offset_hz == 0.0 or iq.size == 0:
+        # Reset the running phase/offset when returning to zero so a later
+        # retune back to the same offset starts fresh instead of resuming a
+        # stale phase (which caused a phase jump/click).
+        if freq_offset_hz == 0.0:
+            state._tune_phase = 0.0
+            state._tune_offset_active = 0.0
         return iq
     if freq_offset_hz != state._tune_offset_active:
         state._tune_phase = 0.0
@@ -878,14 +1019,28 @@ def squelch(
             state._squelch_open = True
 
     if not state._squelch_open:
-        # Mute audio with a brief linear fade to avoid a hard click when the
-        # squelch closes mid-block.
-        if audio.size > 0:
-            fade_len = min(48, audio.size)  # 1 ms at 48 kHz
-            for i in range(fade_len):
-                audio[i] = audio[i] * (1.0 - float(i) / fade_len)
-        return audio * 0.0
+        # Click-free close: ramp the first N samples from the last open
+        # level down to silence (cross-block fade), remainder zeros.
+        # This removes the open->closed discontinuity at the block boundary.
+        out = np.zeros_like(audio)
+        fade_len = min(240, audio.size)  # 5 ms at 48 kHz
+        if fade_len > 0 and audio.size > 0:
+            start = float(state._squelch_last)
+            out[:fade_len] = np.linspace(start, 0.0, fade_len, dtype=np.float32)
+        state._squelch_last = 0.0
+        return out
 
+    # Open: track tail for a future close, and fade in briefly if we just
+    # re-opened (last == 0) so closed->open doesn't click either.
+    if audio.size == 0:
+        return audio
+    if abs(float(state._squelch_last)) < 1e-9:
+        fade_len = min(240, audio.size)
+        if fade_len > 0:
+            ramp = np.arange(fade_len, dtype=np.float32) / float(fade_len)
+            audio = audio.copy()
+            audio[:fade_len] *= ramp
+    state._squelch_last = float(audio[-1]) if audio.size else 0.0
     return audio
 
 
@@ -924,8 +1079,8 @@ def _apply_mute_ramp(audio: np.ndarray, state: DemodState = _default_state) -> n
         return audio
 
     fade = min(state._mute_ramp, audio.size)
-    for i in range(fade):
-        audio[i] = audio[i] * float(i) / fade
+    ramp = np.arange(fade, dtype=np.float32) / float(fade)
+    audio[:fade] *= ramp
     state._mute_ramp -= fade
     return audio
 
@@ -933,6 +1088,111 @@ def _apply_mute_ramp(audio: np.ndarray, state: DemodState = _default_state) -> n
 # ---------------------------------------------------------------------------
 # Demodulation dispatcher
 # ---------------------------------------------------------------------------
+
+
+def _channelizer_spec(sample_rate: int, target_if: int) -> tuple[int, int, list[tuple[int, np.ndarray]]]:
+    """Return (if_rate, stages) matching _channelize()'s integer decimation."""
+    if sample_rate <= target_if:
+        return int(sample_rate), []
+    decim = max(1, int(sample_rate // target_if))
+    if decim <= 1:
+        return int(sample_rate), []
+    return int(sample_rate // decim), _decim_stages(decim)
+
+
+def _build_native_chain(mode: str, sample_rate: int, audio_rate: int, bw: int):
+    """Construct a Rust DemodChain with scipy-designed FIR taps."""
+    chain = _native.NativeDemodChain(mode, sample_rate, audio_rate, bw)
+
+    if mode == "wbfm":
+        if_rate, stages = _channelizer_spec(sample_rate, WBFM_IF_RATE)
+        for step, taps in stages:
+            chain.add_channel_stage(step, taps)
+        carson_bw = int(2 * (75000 + bw))
+        pre_bw = max(50000, min(if_rate // 2 - 10000, carson_bw))
+        pre_bw = min(pre_bw, 95_000)
+        pre_taps = _lowpass(if_rate, pre_bw, taps=511) if pre_bw < if_rate // 2 - 5000 else None
+        chain.set_pre_filter(pre_taps)
+        audio_bw = max(1000, min(bw, if_rate // 2 - 1000))
+        chain.set_audio_filter(_lowpass(if_rate, audio_bw))
+        up, down = _resample_factors(if_rate, audio_rate)
+        if if_rate == audio_rate:
+            chain.set_resampler(1, 1, None)
+        else:
+            chain.set_resampler(up, down, _resample_taps(up, down))
+    elif mode == "am":
+        if_rate, stages = _channelizer_spec(sample_rate, AM_IF_RATE)
+        for step, taps in stages:
+            chain.add_channel_stage(step, taps)
+        chain.set_pre_filter(None)
+        audio_bw = max(500, min(bw, audio_rate // 2 - 500))
+        chain.set_audio_filter(_lowpass(audio_rate, audio_bw))
+        up, down = _resample_factors(if_rate, audio_rate)
+        if if_rate == audio_rate:
+            chain.set_resampler(1, 1, None)
+        else:
+            chain.set_resampler(up, down, _resample_taps(up, down))
+    else:
+        if_rate, stages = _channelizer_spec(sample_rate, SSB_IF_RATE)
+        for step, taps in stages:
+            chain.add_channel_stage(step, taps)
+        # SSB/CW: complex sideband lowpass is applied in the chain (conjugated
+        # first for LSB); no separate real audio lowpass, then AGC.
+        # For CW the carrier is shifted to +CW_PITCH_HZ, so the lowpass must
+        # extend past the pitch by half the selected CW bandwidth.
+        cutoff_hz = (CW_PITCH_HZ + bw / 2.0) if mode == "cw" else float(bw)
+        chain.set_pre_filter(_lowpass(if_rate, cutoff_hz, taps=255))
+        chain.set_audio_filter(None)
+        up, down = _resample_factors(if_rate, audio_rate)
+        if if_rate == audio_rate:
+            chain.set_resampler(1, 1, None)
+        else:
+            chain.set_resampler(up, down, _resample_taps(up, down))
+    return chain
+
+
+def _demodulate_native(
+    iq: np.ndarray,
+    mode: str,
+    *,
+    sample_rate: int,
+    audio_rate: int,
+    freq_offset_hz: float,
+    bw: int,
+    squelch_threshold: float,
+    state: DemodState,
+) -> np.ndarray:
+    rate_changed = sample_rate != state._last_demod_rate
+    if rate_changed:
+        _reset_audio_dsp_state(state)
+        state._last_demod_rate = sample_rate
+
+    key = (mode, sample_rate, audio_rate, bw)
+    chain = state._native_chain
+    if chain is None or state._native_chain_key != key:
+        if chain is not None:
+            try:
+                chain.close()
+            except Exception:
+                pass
+            chain = None
+        chain = _build_native_chain(mode, sample_rate, audio_rate, bw)
+        state._native_chain = chain
+        state._native_chain_key = key
+        # Rate change -> long mute ramp (startup/filter transient); mode or
+        # bandwidth change at the same rate -> short ramp to mask the swap.
+        ramp = 0.060 if rate_changed else 0.005
+        chain.set_mute_ramp(int(ramp * max(audio_rate, 1)))
+
+    iq_arr = np.asarray(iq, dtype=np.complex64)
+    max_out = int(iq_arr.size * audio_rate / max(1, sample_rate)) + 512
+    pcm = chain.process(iq_arr, float(freq_offset_hz), float(squelch_threshold), max_out)
+
+    state._last_if_power_db = chain.last_if_power_db
+    state._last_signal_power_db = state._last_if_power_db
+    state._squelch_open = chain.squelch_open
+    state._last_tune_offset = freq_offset_hz
+    return pcm
 
 
 def demodulate(
@@ -947,6 +1207,24 @@ def demodulate(
     state: DemodState = _default_state,
 ) -> np.ndarray:
     mode = mode.lower()
+    if mode not in {"wbfm", "am", "usb", "lsb", "cw"}:
+        raise ValueError(f"unsupported demodulation mode: {mode}")
+
+    if _USE_NATIVE:
+        if bandwidth_hz is None:
+            bw_map = {"wbfm": 15_000, "am": 5_000, "usb": 3_000, "lsb": 3_000, "cw": 500}
+            bw = bw_map.get(mode, 5_000)
+        else:
+            bw = int(bandwidth_hz)
+        return _demodulate_native(
+            iq, mode,
+            sample_rate=int(sample_rate),
+            audio_rate=int(audio_rate),
+            freq_offset_hz=float(freq_offset_hz),
+            bw=bw,
+            squelch_threshold=float(squelch_threshold),
+            state=state,
+        )
 
     if sample_rate != state._last_demod_rate:
         _reset_audio_dsp_state(state)
@@ -980,9 +1258,12 @@ def demodulate(
 
     # Slide the tuned signal down to baseband before demodulating. When the
     # user clicks off-centre on the waterfall the band stays put, so the signal
-    # is no longer at DC -- this shift brings it there.
+    # is no longer at DC -- this shift brings it there. For CW we offset the
+    # shift by -CW_PITCH_HZ so the carrier lands at +CW_PITCH_HZ in the USB
+    # passband and is heard as a tone.
+    shift_offset_hz = freq_offset_hz - CW_PITCH_HZ if mode == "cw" else freq_offset_hz
     iq_shifted = _frequency_shift(
-        np.asarray(iq, dtype=np.complex64), freq_offset_hz, sample_rate, state=state
+        np.asarray(iq, dtype=np.complex64), shift_offset_hz, sample_rate, state=state
     )
 
     # Each demod function sets _last_if_power_db from its channelized IF
@@ -991,7 +1272,7 @@ def demodulate(
 
     # Resolve bandwidth: use mode defaults if not specified.
     if bandwidth_hz is None:
-        bw_map = {"wbfm": 15_000, "am": 5_000, "usb": 3_000, "lsb": 3_000, "cw": 900}
+        bw_map = {"wbfm": 15_000, "am": 5_000, "usb": 3_000, "lsb": 3_000, "cw": 500}
         bw = bw_map.get(mode, 5_000)
     else:
         bw = int(bandwidth_hz)
@@ -1006,12 +1287,13 @@ def demodulate(
         )
     elif mode in {"usb", "lsb", "cw"}:
         sideband = "usb" if mode == "cw" else mode
+        ssb_bw = int(CW_PITCH_HZ + bw / 2.0) if mode == "cw" else bw
         pcm = demodulate_ssb(
             iq_shifted,
             sample_rate=sample_rate,
             audio_rate=audio_rate,
             sideband=sideband,
-            bandwidth_hz=bw,
+            bandwidth_hz=ssb_bw,
             state=state,
         )
     else:

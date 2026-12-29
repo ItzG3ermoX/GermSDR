@@ -63,7 +63,9 @@ const FRAG_SRC = `#version 300 es
     float timeY = mod(u_head - v_uv.y, 1.0);
 
     ivec2 sz = textureSize(u_wf, 0);
-    int yi = int(floor(timeY * float(sz.y)));
+    // +0.5 rounds to the nearest texel row, avoiding float-precision
+    // off-by-one rows (u_head already points at the newest written row).
+    int yi = int(floor(timeY * float(sz.y) + 0.5)) % sz.y;
 
     // PEAK (max-hold) sampling along frequency -- the key to a SHARP waterfall.
     // Several FFT bins can fall under one screen pixel; if we blended them
@@ -87,8 +89,8 @@ const FRAG_SRC = `#version 300 es
   }
 `;
 
-const ENCODE_MIN_DB = -160;
-const ENCODE_SPAN_DB = 200;
+// Bins arrive already quantised by the backend (uint8, db = byte/255*200 - 160),
+// matching the shader's decode (r * 200 - 160).
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
@@ -127,6 +129,7 @@ export class WaterfallRenderer {
   private wfTex: WebGLTexture;
   private lutTex: WebGLTexture;
   private vao: WebGLVertexArrayObject;
+  private quadBuffer!: WebGLBuffer;
   private rowBuffer: Uint8Array;
   private writeRow = 0;
   private readonly sourceWidth: number;
@@ -147,7 +150,9 @@ export class WaterfallRenderer {
 
   // Notified whenever the user changes the view. Pan is optional: omitted on a
   // pure zoom change so the backend keeps its own (edge-following) pan.
-  onViewChange?: (zoom: number, pan?: number) => void;
+  // anchorX is the screen fraction (0..1) that should stay under the cursor
+  // for mouse-wheel/pinch zoom (main.ts turns it into an anchored pan).
+  onViewChange?: (zoom: number, pan?: number, anchorX?: number) => void;
 
   // Notified whenever the zoom level changes for ANY reason (wheel, pinch, or
   // a programmatic setZoom from the slider). The UI uses this to keep the zoom
@@ -159,7 +164,9 @@ export class WaterfallRenderer {
   static readonly MIN_ZOOM = 1;
   static readonly MAX_ZOOM = 64;
 
-  constructor(private readonly canvas: HTMLCanvasElement, fftSize: number, historyRows = 1080) {
+  // ~14 s of history at 36 rows/s: enough to be useful while still refilling
+  // quickly after a zoom/recentre clears the old-scale rows.
+  constructor(private readonly canvas: HTMLCanvasElement, fftSize: number, historyRows = 512) {
     const gl = canvas.getContext('webgl2', {
       alpha: false, antialias: false, depth: false, stencil: false,
       powerPreference: 'high-performance',
@@ -182,25 +189,31 @@ export class WaterfallRenderer {
   private setupZoomPan(): void {
     const canvas = this.canvas;
 
-    // Mouse wheel: zoom in/out around the tuned frequency.
+    // Mouse wheel: zoom in/out around the frequency under the cursor.
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
-      this.setZoom(this.zoom * (e.deltaY < 0 ? 1.25 : 0.8));
+      const rect = canvas.getBoundingClientRect();
+      const anchorX = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      this.setZoom(this.zoom * (e.deltaY < 0 ? 1.25 : 0.8), anchorX);
     }, { passive: false });
 
-    // Touch pinch zoom, also centred.
+    // Touch pinch zoom around the pinch midpoint.
     let lastTouchDist = 0;
+    let lastTouchMidX = 0.5;
     canvas.addEventListener('touchstart', (e) => {
       if (e.touches.length === 2) {
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         lastTouchDist = Math.abs(dx);
+        const rect = canvas.getBoundingClientRect();
+        const mid = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        lastTouchMidX = Math.min(1, Math.max(0, (mid - rect.left) / Math.max(1, rect.width)));
       }
     }, { passive: true });
     canvas.addEventListener('touchmove', (e) => {
       if (e.touches.length === 2) {
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dist = Math.abs(dx);
-        if (lastTouchDist > 0) this.setZoom(this.zoom * (dist / lastTouchDist));
+        if (lastTouchDist > 0) this.setZoom(this.zoom * (dist / lastTouchDist), lastTouchMidX);
         lastTouchDist = dist;
       }
     }, { passive: true });
@@ -215,12 +228,12 @@ export class WaterfallRenderer {
   // (pan) -- the backend owns pan and only moves it when the tuned signal
   // reaches the window edge -- so zooming in does NOT recentre on the tuned
   // signal: it stays put where you clicked.
-  setZoom(next: number): void {
+  setZoom(next: number, anchorX?: number): void {
     const z = Math.max(WaterfallRenderer.MIN_ZOOM,
                        Math.min(WaterfallRenderer.MAX_ZOOM, next));
     if (z === this.zoom) return;
     this.zoom = z;
-    this.onViewChange?.(this.zoom);
+    this.onViewChange?.(this.zoom, undefined, anchorX);
     this.onZoomChange?.(this.zoom);
   }
 
@@ -239,16 +252,45 @@ export class WaterfallRenderer {
     return this.dragOffset;
   }
 
-  pushRow(bins: Float32Array): void {
+  /** Number of rows written since creation / last clearHistory(). */
+  get rowsWritten(): number {
+    return this.writeRow;
+  }
+
+  /** Wipe the time-history ring (used when the visible slice changes, e.g.
+   *  zoom). Old rows were recorded at a different span/dB scale; keeping them
+   *  causes stretched ghost bands and hard seams for ~30 s until they scroll
+   *  off. */
+  clearHistory(): void {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.wfTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const empty = new Uint8Array(this.textureWidth * this.height);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, 0, 0, this.textureWidth, this.height,
+      gl.RED, gl.UNSIGNED_BYTE, empty,
+    );
+    this.writeRow = 0;
+  }
+
+  pushRow(bins: Uint8Array): void {
     if (bins.length !== this.sourceWidth) return;
     const gl = this.gl;
-    for (let i = 0; i < this.textureWidth; i++) {
-      const start = Math.floor((i * this.sourceWidth) / this.textureWidth);
-      const end = Math.max(start + 1, Math.floor(((i + 1) * this.sourceWidth) / this.textureWidth));
-      let db = Number.NEGATIVE_INFINITY;
-      for (let j = start; j < end; j++) db = Math.max(db, bins[j]);
-      const encoded = ((db - ENCODE_MIN_DB) / ENCODE_SPAN_DB) * 255;
-      this.rowBuffer[i] = Math.min(255, Math.max(0, Math.round(encoded)));
+    if (this.textureWidth === this.sourceWidth) {
+      // Common case: texture holds the full FFT width -> straight copy.
+      this.rowBuffer.set(bins);
+    } else {
+      // GPU texture-width cap: peak-reduce groups of bins. The uint8 encoding
+      // is monotonic in dB, so taking max bytes is the same as max dB.
+      for (let i = 0; i < this.textureWidth; i++) {
+        const start = Math.floor((i * this.sourceWidth) / this.textureWidth);
+        const end = Math.max(start + 1, Math.floor(((i + 1) * this.sourceWidth) / this.textureWidth));
+        let value = 0;
+        for (let j = start; j < end; j++) {
+          if (bins[j] > value) value = bins[j];
+        }
+        this.rowBuffer[i] = value;
+      }
     }
     gl.bindTexture(gl.TEXTURE_2D, this.wfTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -270,7 +312,10 @@ export class WaterfallRenderer {
 
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_min'), dbMin);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_max'), dbMax);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_head'), (this.writeRow % this.height) / this.height);
+    // Newest row is the last one written (writeRow - 1); top of screen maps
+    // to it. The old write-pointer value showed the oldest/empty row on top.
+    const headRow = (this.writeRow - 1 + this.height) % this.height;
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_head'), headRow / this.height);
     // Server-side zoom: the incoming texture is already exactly the visible
     // slice, so the shader draws it 1:1 (no GPU zoom/pan window).
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_zoom'), 1.0);
@@ -294,6 +339,7 @@ export class WaterfallRenderer {
     gl.deleteTexture(this.wfTex);
     gl.deleteTexture(this.lutTex);
     gl.deleteVertexArray(this.vao);
+    gl.deleteBuffer(this.quadBuffer);
     gl.deleteProgram(this.program);
   }
 
@@ -319,6 +365,7 @@ export class WaterfallRenderer {
     const vao = gl.createVertexArray();
     const buffer = gl.createBuffer();
     if (!vao || !buffer) throw new Error('failed to create WebGL quad');
+    this.quadBuffer = buffer;
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);

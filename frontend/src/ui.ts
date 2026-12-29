@@ -5,6 +5,8 @@ export interface UiElements {
   canvas: HTMLCanvasElement;
   freqStrip: HTMLCanvasElement;
   bandPlan: HTMLCanvasElement;
+  wfCrosshair: HTMLElement;
+  wfCursorFreq: HTMLElement;
   frequencyInput: HTMLInputElement;
   tuneButton: HTMLButtonElement;
   modeSegments: HTMLElement;
@@ -62,6 +64,8 @@ export function getUi(): UiElements {
     canvas: byId<HTMLCanvasElement>('waterfall'),
     freqStrip: byId<HTMLCanvasElement>('freqStrip'),
     bandPlan: byId<HTMLCanvasElement>('bandPlan'),
+    wfCrosshair: byId<HTMLElement>('wfCrosshair'),
+    wfCursorFreq: byId<HTMLElement>('wfCursorFreq'),
     frequencyInput: byId<HTMLInputElement>('frequencyInput'),
     tuneButton: byId<HTMLButtonElement>('tuneButton'),
     modeSegments: byId<HTMLElement>('modeSegments'),

@@ -6,7 +6,8 @@ export interface WaterfallFrame {
   sampleRate: number;
   fftSize: number;
   flags: number;
-  bins: Float32Array;
+  /** Encoded dBFS bins: db = byte / 255 * 200 - 160. */
+  bins: Uint8Array;
 }
 
 export function parseWaterfallFrame(buffer: ArrayBuffer): WaterfallFrame {
@@ -15,13 +16,13 @@ export function parseWaterfallFrame(buffer: ArrayBuffer): WaterfallFrame {
   }
 
   const view = new DataView(buffer);
-  const seq = view.getUint32(0, false);
-  const centerFreq = view.getFloat64(4, false);
-  const sampleRate = view.getFloat32(12, false);
-  const fftSize = view.getUint16(16, false);
-  const flags = view.getUint16(18, false);
+  const seq = view.getUint32(0, true);
+  const centerFreq = view.getFloat64(4, true);
+  const sampleRate = view.getFloat32(12, true);
+  const fftSize = view.getUint16(16, true);
+  const flags = view.getUint16(18, true);
 
-  const expectedBytes = HEADER_BYTES + fftSize * Float32Array.BYTES_PER_ELEMENT;
+  const expectedBytes = HEADER_BYTES + fftSize;
   if (buffer.byteLength < expectedBytes) {
     throw new Error(`waterfall payload short: expected ${expectedBytes}, got ${buffer.byteLength}`);
   }
@@ -32,7 +33,7 @@ export function parseWaterfallFrame(buffer: ArrayBuffer): WaterfallFrame {
     sampleRate,
     fftSize,
     flags,
-    bins: new Float32Array(buffer, HEADER_BYTES, fftSize),
+    bins: new Uint8Array(buffer, HEADER_BYTES, fftSize),
   };
 }
 
