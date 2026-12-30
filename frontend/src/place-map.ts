@@ -143,7 +143,11 @@ export class PlaceMap {
   }
 
   private fit(): void {
-    if (!this.follow || !this.shown.size || !this.root.clientWidth) return;
+    if (!this.follow || !this.root.clientWidth) return;
+    if (!this.shown.size) {
+      if (this.home) this.map.setView([this.home.lat, this.home.lon], 4, { animate: false });
+      return;
+    }
     const bounds = L.latLngBounds([...this.shown.values()].map((s) => s.marker.getLatLng()));
     if (this.home) bounds.extend([this.home.lat, this.home.lon]);
     this.map.fitBounds(bounds, { padding: [36, 36], maxZoom: 9, animate: false });

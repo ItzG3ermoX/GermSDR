@@ -60,6 +60,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   const output = byId('decoderOutput');
   const viewButton = byId<HTMLButtonElement>('decoderView');
   const mapBox = byId('decoderMap');
+  const mapButton = byId<HTMLButtonElement>('mapButton');
+  const closeButton = byId<HTMLButtonElement>('decoderClose');
 
   let decoders: DecoderInfo[] = [];
   let running: DecoderInfo | null = null;
@@ -72,6 +74,9 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   let places = new Map<string, Place>();
   let map: PlaceMap | null = null;
   let mapWanted = false;
+  let mapAlone = false; // opened from the top bar, without a decoder that fills it
+  let lastPlaces: Place[] = []; // stay on the map after the decoder has stopped
+  let said = { text: '', kind: '' };
   let home: Point | null = null;
   let homeLocator = '';
   let following = true; // scroll along with the row that is being drawn
@@ -80,8 +85,18 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   const chosen = (): DecoderInfo | undefined => decoders.find((d) => d.key === select.value);
 
   function showState(text: string, kind = ''): void {
-    state.textContent = text;
-    state.dataset.kind = kind;
+    said = { text, kind };
+    showHead();
+  }
+
+  function showHead(): void {
+    title.textContent = mapAlone ? 'Map of stations' : running?.label ?? '';
+    state.textContent = !mapAlone ? said.text
+      : lastPlaces.length ? 'From the last decoder' : 'Start FT8, ADS-B or AIS';
+    state.dataset.kind = mapAlone ? '' : said.kind;
+    const label = mapAlone ? 'Close' : 'Stop and close';
+    closeButton.title = label;
+    closeButton.setAttribute('aria-label', label);
   }
 
   function showChoice(): void {
@@ -134,6 +149,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     }
     if (!Array.isArray(decoders)) decoders = [];
     tab.hidden = decoders.length === 0;
+    mapButton.hidden = !decoders.some((d) => d.map && d.available);
     fillList();
   }
 
@@ -144,6 +160,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     output.className = `dec-output ${running?.view ?? ''}`;
     rows = new Map();
     places = new Map();
+    lastPlaces = [];
     map?.clear();
     table = null;
     canvas = null;
@@ -166,7 +183,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   // --- map -------------------------------------------------------------------
 
   function showMap(): void {
-    if (!running?.map) return;
+    if (mapAlone) map?.show(lastPlaces);
+    if (mapAlone || !running?.map) return;
     const now = Date.now() / 1000;
     for (const [id, place] of places) if (now - place.seen > PLACE_LIFE) places.delete(id);
     const found = running.view === 'table'
@@ -180,9 +198,10 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
           .map(([name, label, unit]) => `${label} ${row[name]}${unit === '°' ? '°' : unit ? ` ${unit}` : ''}`).join(', '),
       }))
       : [...places.values()];
+    lastPlaces = found;
     viewButton.textContent = mapWanted ? 'List' : found.length ? `Map (${found.length})` : 'Map';
     if (mapWanted) map?.show(found);
-    if (home && found.length && running.view === 'log' && state.dataset.kind === 'running') {
+    if (home && found.length && running.view === 'log' && said.kind === 'running') {
       const from = home;
       const far = found.reduce((a, b) => (distanceKm(from, b) > distanceKm(from, a) ? b : a));
       showState(`Farthest: ${far.id}, ${kmText(distanceKm(from, far))}`, 'running');
@@ -190,8 +209,9 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   }
 
   async function chooseView(): Promise<void> {
-    const visible = mapWanted && !!running?.map;
-    viewButton.hidden = !running?.map;
+    const visible = mapAlone || (mapWanted && !!running?.map);
+    viewButton.hidden = mapAlone || !running?.map;
+    mapButton.setAttribute('aria-pressed', String(visible));
     viewButton.setAttribute('aria-pressed', String(visible));
     output.hidden = visible;
     mapBox.hidden = !visible;
@@ -204,10 +224,13 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
         map.setHome(home);
       } catch {
         mapWanted = false;
+        if (mapAlone && !running) panel.hidden = true;
+        mapAlone = false;
         showState('The map could not be loaded', 'failed');
         return chooseView();
       }
     }
+    showHead();
     if (!visible) output.scrollTop = running?.view === 'table' ? 0 : output.scrollHeight;
     showMap();
   }
@@ -291,7 +314,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
         return line;
       });
     table.replaceChildren(...lines);
-    if (state.dataset.kind === 'running') showState(`${rows.size} heard`, 'running');
+    if (said.kind === 'running') showState(`${rows.size} heard`, 'running');
   }
 
   function startPicture(event: { id: number; name: string; width: number; height: number; colours: number }): void {
@@ -401,14 +424,35 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     old?.close();
   }
 
-  function start(info: DecoderInfo): void {
-    disconnect();
-    running = info;
-    title.textContent = info.label;
+  function openPanel(): void {
     panel.hidden = false;
     // On a phone the open controls would cover the result.
     const controls = byId('panelToggle');
     if (window.matchMedia('(max-width: 700px)').matches && controls.getAttribute('aria-expanded') === 'true') controls.click();
+  }
+
+  /** The button in the top bar: the map, or back to what was there before. */
+  function toggleMap(): void {
+    if (mapAlone) {
+      mapAlone = false;
+      mapWanted = false;
+      if (!running) panel.hidden = true;
+    } else if (running?.map) {
+      mapWanted = !mapWanted;
+    } else {
+      mapAlone = true;
+      openPanel();
+    }
+    void chooseView();
+  }
+
+  function start(info: DecoderInfo): void {
+    disconnect();
+    // Whoever looks at the map wants the new stations on it.
+    if (mapAlone) mapWanted = true;
+    mapAlone = false;
+    running = info;
+    openPanel();
     clear();
     showState('Starting');
     void chooseView();
@@ -419,7 +463,10 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   function stop(hide = true): void {
     disconnect();
     running = null;
-    if (hide) panel.hidden = true;
+    if (hide && !mapAlone) {
+      panel.hidden = true;
+      mapButton.setAttribute('aria-pressed', 'false');
+    }
     showChoice();
   }
 
@@ -435,7 +482,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   });
   output.addEventListener('wheel', () => { following = false; }, { passive: true });
   output.addEventListener('touchmove', () => { following = false; }, { passive: true });
-  byId('decoderClose').addEventListener('click', () => stop());
+  closeButton.addEventListener('click', () => (mapAlone ? toggleMap() : stop()));
+  mapButton.addEventListener('click', toggleMap);
   byId('decoderClear').addEventListener('click', () => clear());
   viewButton.addEventListener('click', () => { mapWanted = !mapWanted; void chooseView(); });
   window.setInterval(() => { showRows(); showMap(); }, 5_000);

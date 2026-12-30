@@ -723,6 +723,7 @@ input[type="checkbox"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -998,6 +999,7 @@ input[type="checkbox"] {
 }
 .passband-row button svg { width: 16px; height: 16px; }
 .icon-btn[hidden] { display: none; }
+#mapButton[aria-pressed='true'] { background: #14313c; color: var(--accent); }
 
 .admin-dialog {
   width: min(640px, calc(100vw - 20px));
@@ -1499,6 +1501,14 @@ input[type="checkbox"] {
     width: 22px;
     height: 22px;
   }
+}
+
+/* Room for four buttons next to the name. */
+@media (max-width: 480px) {
+  .topbar { gap: 4px; }
+  .topbar .clients { display: none; }
+  .topbar .clock { margin-right: 4px; }
+  .topbar .admin-btn { flex: none; margin-left: 4px; }
 }
 
 @media (max-width: 350px) {

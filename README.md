@@ -178,7 +178,8 @@ decoder, press one of its usual frequencies or tune yourself, and press
 | POCSAG, FLEX | pagers, admin only | `multimon-ng` |
 
 FT8, FT4, APRS, ADS-B, AIS and HFDL have a **Map** button: it shows who said
-where they are. An FT8 place is the middle of a locator square, so up to about
+where they are. The map button in the top bar opens the same map at any time and
+keeps the last stations after a decoder stops. An FT8 place is the middle of a locator square, so up to about
 100 km off. Map pictures come straight from openstreetmap.org to the visitor's
 browser, only once the map is opened. No key is needed, but keep the credit on
 the map visible.
