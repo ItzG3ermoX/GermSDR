@@ -5,7 +5,7 @@ from .base import Decoder, Emit, Preset, Spec
 from .keyed import Morse, Teletype
 from .manager import DecoderManager, Subscription, TooManyDecoders
 from .pictures import Fax, Sstv
-from .programs import Acars, Adsb, Ais, Ft8, Hfdl, Ism, Multimon, Packet, Vdl2
+from .programs import Acars, Adsb, Ais, Ft8, Hfdl, Ism, Multimon, Packet, Vdl2, Wspr
 from .rds import Rds
 from .voice import Dmr
 
@@ -19,6 +19,11 @@ FT8_BANDS = (
     ("17 m", 18_100_000), ("15 m", 21_074_000), ("10 m", 28_074_000), ("2 m", 144_174_000),
 )
 FT4_BANDS = (("80 m", 3_575_000), ("40 m", 7_047_500), ("20 m", 14_080_000), ("15 m", 21_140_000), ("10 m", 28_180_000))
+
+WSPR_BANDS = (
+    ("160 m", 1_836_600), ("80 m", 3_568_600), ("40 m", 7_038_600), ("30 m", 10_138_700), ("20 m", 14_095_600),
+    ("17 m", 18_104_600), ("15 m", 21_094_600), ("10 m", 28_124_600), ("2 m", 144_489_000),
+)
 
 
 def _multimon(*demodulators: str):
@@ -39,6 +44,9 @@ SPECS: dict[str, Spec] = {
         Spec("ft4", "FT4", "Amateur radio", "Messages appear every 7.5 seconds.",
              lambda emit, mode: Ft8(emit, "FT4"), "log",
              tuple(Preset(name, hz, "usb") for name, hz in FT4_BANDS), has_places=True, program="decode_ft8"),
+        Spec("wspr", "WSPR", "Amateur radio", "Weak beacons. Results appear every 2 minutes, at even minutes.",
+             lambda emit, mode: Wspr(emit), "log",
+             tuple(Preset(name, hz, "usb") for name, hz in WSPR_BANDS), has_places=True, program="wsprd"),
         Spec("rtty", "RTTY 45", "Amateur radio", "Tune so that both tones are inside the marked channel.",
              lambda emit, mode: Teletype(emit, mode, 45.45, 170), "text",
              (Preset("80 m", 3_580_000, "lsb"), Preset("40 m", 7_042_000, "lsb"), Preset("20 m", 14_082_000, "lsb"))),

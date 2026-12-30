@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import ipaddress
 import json
 import logging
@@ -21,6 +22,7 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, PlainTextResponse
 
 from .auth import AdminAuth
+from .reporter import ReportSettings
 
 
 LOGGER = logging.getLogger(__name__)
@@ -94,6 +96,7 @@ class Store:
         self._path = folder / "germsdr.json"
         self.bans: dict[str, dict[str, object]] = {}
         self.locator = ""
+        self.reports = ReportSettings()
         try:
             data = json.loads(self._path.read_text("utf-8"))
             for key, ban in data.get("bans", {}).items():
@@ -104,6 +107,7 @@ class Store:
                 }
             locator = str(data.get("locator", ""))
             self.locator = locator if LOCATOR.fullmatch(locator) else ""
+            self.reports = ReportSettings.read(data.get("psk_reporter"))
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -114,7 +118,9 @@ class Store:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-                json.dump({"bans": self.bans, "locator": self.locator}, file, indent=1)
+                json.dump({
+                    "bans": self.bans, "locator": self.locator, "psk_reporter": dataclasses.asdict(self.reports),
+                }, file, indent=1)
             os.replace(temporary, self._path)
         except OSError as exc:
             LOGGER.warning("Cannot save %s (%s): bans last until the next restart", self._path, exc)

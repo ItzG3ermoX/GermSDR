@@ -7,6 +7,9 @@ Place = dict[str, object]
 
 GRID = re.compile(r"[A-R]{2}[0-9]{2}")
 CALLSIGN = re.compile(r"(?=[A-Z0-9/]*[A-Z])(?=[A-Z0-9/]*[0-9])[A-Z0-9/]{3,13}")
+# A callsign as radio amateurs have them, maybe with a country before or /P after it.
+AMATEUR = re.compile(
+    r"(?:[A-Z0-9]{1,4}/)?(?:[A-Z]{1,2}|[A-Z][0-9]|[0-9][A-Z]{1,2})[0-9]{1,4}[A-Z]{1,6}(?:/[A-Z0-9]{1,4})?")
 PLAIN = re.compile(r"(\d\d)([0-5][\d ]\.[\d ]{2})([NS])[!-~](\d{3})([0-5][\d ]\.[\d ]{2})([EW])[!-~]")
 PACKED = re.compile(r"[/\\A-Za-j]([!-{]{4})([!-{]{4})[!-~]")
 TIME = re.compile(r"\d{6}[zh/]")
@@ -38,6 +41,40 @@ def from_ft8(text: str) -> Place | None:
     if not CALLSIGN.fullmatch(name):
         return None
     return place(name, *grid_centre(words[-1]), words[-1])
+
+
+def from_wspr(text: str) -> Place | None:
+    """OK1ABC JO70 23: the sender, the locator and the power in dBm."""
+    words = text.split()
+    if len(words) != 3 or not GRID.fullmatch(words[1][:4]) or not CALLSIGN.fullmatch(words[0].strip("<>")):
+        return None
+    watts = 10 ** (int(words[2]) / 10) / 1_000
+    return place(words[0].strip("<>"), *grid_centre(words[1][:4]), f"{words[1]}, {watts:.2g} W")
+
+
+def sender(kind: str, text: str) -> tuple[str, str] | None:
+    """Callsign and locator ("" = not said) of who sent this, only if both the
+    message and the callsign leave no doubt. For reports to others."""
+    words = text.split()
+    grid = ""
+    if kind == "wspr":
+        if len(words) not in (2, 3):
+            return None
+        call = words[0]
+        if len(words) == 3:
+            grid = words[1]
+    else:
+        if len(words) > 2 and GRID.fullmatch(words[-1]) and words[-1] != "RR73":
+            grid = words.pop()
+        elif not words or words[0] != "CQ":
+            return None  # as WSJT-X does: calls to everybody, or with a locator
+        if len(words) < 2:
+            return None
+        call = words[-1]
+    # <OK1ABC> came as a short checksum that several callsigns share.
+    if not AMATEUR.fullmatch(call) or (grid and not re.fullmatch(r"[A-R]{2}[0-9]{2}(?:[A-X]{2})?", grid)):
+        return None
+    return call, grid
 
 
 def _degrees(whole: str, minutes: str, side: str) -> float:

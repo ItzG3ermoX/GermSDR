@@ -462,3 +462,35 @@ def dmr(frames: list[list[int]], target: int, source: int, rate: int, colour: in
     track = np.convolve(train, shape, "same")
     assert rate % 48_000 == 0
     return fm(np.repeat(track, rate // 48_000), rate)
+
+
+# --- WSPR -------------------------------------------------------------------
+
+
+def wspr(call: str, grid: str, dbm: int, rate: int, hz: float) -> np.ndarray:
+    """The 162 tones of a beacon, 1 s into a slot of two minutes."""
+    letters = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ "
+    c = [letters.index(x) for x in (call if call[2].isdigit() else " " + call).ljust(6)]
+    n = c[0]
+    n = n * 36 + c[1]
+    n = n * 10 + c[2]
+    for x in c[3:]:
+        n = n * 27 + x - 10
+    a, b, d, e = ord(grid[0]) - 65, ord(grid[1]) - 65, int(grid[2]), int(grid[3])
+    m = ((179 - 10 * a - d) * 180 + 10 * b + e) * 128 + dbm + 64
+    bits = [int(x) for x in f"{n:028b}{m:022b}"] + [0] * 31
+    coded, register = [], 0
+    for bit in bits:
+        register = (register << 1 | bit) & 0xFFFFFFFF
+        coded += [bin(register & poly).count("1") & 1 for poly in (0xF2D05351, 0xE4613C47)]
+    order = [r for r in (int(f"{i:08b}"[::-1], 2) for i in range(256)) if r < 162]
+    data = np.zeros(162, int)
+    data[order] = coded
+    sync = np.array([int(x) for x in (
+        "110000001000111000100101111000000010010100000010110011010001101000011010101010010"
+        "010110001101010001000001001001110110011010001110000010100110000000110101100011000")])
+    tones = np.repeat(sync + 2 * data, 8192 * rate // 12_000)
+    phase = np.cumsum(2 * np.pi * (hz + (tones - 1.5) * 12_000 / 8_192) / rate)
+    out = np.zeros(120 * rate, dtype=complex)
+    out[rate : rate + phase.size] = np.exp(1j * phase)
+    return out

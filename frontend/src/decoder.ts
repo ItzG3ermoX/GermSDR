@@ -246,6 +246,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
       line.append(element('time', '', clock(event.slot ?? event.time)));
       const where = event.mhz ? `${event.mhz.toFixed(3)}` : event.audio_hz ? `${event.audio_hz} Hz` : '';
       if (where) line.append(element('i', '', where));
+      if (event.snr !== undefined && event.slot) line.append(element('i', '', `${event.snr} dB`.replace('-', '−')));
       line.append(element('span', '', event.text));
       if (home && event.place) line.append(element('em', '', kmText(distanceKm(home, event.place))));
       output.append(line);

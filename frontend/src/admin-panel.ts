@@ -7,7 +7,10 @@ interface Visitor {
   hz: number | null; mode: string; listening: boolean; decoder: string;
 }
 interface Ban { address: string; since: number; until: number | null; note: string }
-interface Overview { visitors: Visitor[]; bans: Ban[]; address: string; locator: string }
+interface Reports {
+  on: boolean; name: string; antenna: string; waiting: number; sent: number; last: number | null; problem: string;
+}
+interface Overview { visitors: Visitor[]; bans: Ban[]; address: string; locator: string; reports: Reports }
 
 const REFRESH_MS = 3_000;
 const BAN_TIMES: [string, number | null][] = [['1 hour', 1], ['1 day', 24], ['1 week', 168], ['for good', null]];
@@ -156,6 +159,9 @@ export function setUpAdminPanel(
   const citySearch = setUpCitySearch((square) => void savePlace(square));
   const address = byId<HTMLInputElement>('banAddress');
   const time = byId<HTMLSelectElement>('banTime');
+  const reportName = byId<HTMLInputElement>('reportName');
+  const reportAntenna = byId<HTMLInputElement>('reportAntenna');
+  let reportsShown = false; // the boxes are filled once, then they are the admin's
   let timer: number | undefined;
   let asking = ''; // cid of the visitor whose ban is being chosen
   let last: Overview | undefined;
@@ -247,11 +253,54 @@ export function setUpAdminPanel(
     }
     byId('placeNow').textContent = last.locator ? `Now shown: ${last.locator}` : 'Your receiver is not on the map.';
     byId('placeHide').hidden = !last.locator;
+    showReports(last.reports);
     // Do not swap a button away from under the finger that presses it.
     if (!list.matches(':active')) draw();
   }
 
+  function showReports(reports: Reports): void {
+    if (!reportsShown) {
+      reportsShown = true;
+      reportName.value = reports.name;
+      reportAntenna.value = reports.antenna;
+    }
+    reportName.disabled = reports.on;
+    reportAntenna.disabled = reports.on;
+    byId('reportToggle').textContent = reports.on ? 'Stop reporting' : 'Start reporting';
+    const state = byId('reportState');
+    state.classList.toggle('bad', !!reports.problem);
+    state.replaceChildren();
+    if (!reports.on) {
+      state.textContent = 'Off';
+      return;
+    }
+    const facts = [
+      reports.problem || 'On',
+      reports.sent ? `${reports.sent} sent` : '',
+      reports.waiting ? `${reports.waiting} waiting, sent about every 5 minutes` : '',
+    ].filter(Boolean).join(' · ');
+    state.append(facts);
+    if (reports.sent) {
+      const link = document.createElement('a');
+      link.href = `https://pskreporter.info/pskmap.html?callsign=${encodeURIComponent(reports.name)}`;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = 'See them';
+      state.append(' · ', link);
+    }
+  }
+
+  byId('reportForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!last) return;
+    const on = !last.reports.on;
+    void act('/api/admin/reports', { on, name: reportName.value, antenna: reportAntenna.value },
+      on ? 'Reporting to PSK Reporter is on' : 'Reporting to PSK Reporter is off')
+      .then(() => { if (last && !message.classList.contains('bad')) reportName.value = last.reports.name; });
+  });
+
   gear.addEventListener('click', () => {
+    reportsShown = false;
     say('');
     asking = '';
     citySearch.clear();

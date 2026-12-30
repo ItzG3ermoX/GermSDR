@@ -14,7 +14,7 @@ from backend.config import Settings
 from backend.decoders import SPECS, adsb, places, rds
 from backend.decoders.channel import Channelizer
 from backend.decoders.pictures import SSTV_MODES
-from backend.decoders.programs import AircraftData, Ft8
+from backend.decoders.programs import AircraftData, Ft8, Wspr
 from backend.decoders.voice import Dmr, SlotChooser
 from backend.server import create_app
 
@@ -218,8 +218,90 @@ def test_ft8_waits_for_the_time_slot(tmp_path):
     for i in range(0, signal.size, 1_200):
         decoder.process(signal[i : i + 1_200])
         now[0] += 0.1
+    decoder.finish()
     assert [(e["text"], e["audio_hz"], e["slot"]) for e in events] == [("CQ OK1ABC JO70", 1_200, 0)]
     assert events[0]["place"] == {"id": "OK1ABC", "lat": 50.5, "lon": 15.0, "detail": "JO70"}
+
+
+def in_time(kind, signal, rate=12_000):
+    """Everything a decoder with time slots finds in a signal that begins with one."""
+    events, now = [], [0.0]
+    decoder = kind(events.append, clock=lambda: now[0])
+    for i in range(0, signal.size, rate // 10):
+        decoder.process(signal[i : i + rate // 10])
+        now[0] = (i + rate // 10) / rate + 1e-6
+    decoder.finish()
+    decoder.close()
+    return events
+
+
+def hiss_for(snr, rate=12_000):
+    """Noise for on_air(), so that a signal has this strength in 2500 Hz."""
+    return (rate / 2_500 / 10 ** (snr / 10)) ** 0.5
+
+
+@needs("ft8")
+@pytest.mark.parametrize("fast, true_snr, late", [
+    (False, -15, 0.0), (False, -5, 0.5), (False, 10, 0.0), (True, -10, 0.0), (True, 5, 0.6), (True, 5, -0.4)])
+def test_ft8_strength(tmp_path, fast, true_snr, late):
+    import subprocess
+    import wave
+
+    from scipy.signal import hilbert
+
+    name = tmp_path / "ft8.wav"
+    subprocess.run([decoders.base.find_program("gen_ft8"), "CQ OK1ABC JO70", str(name), "1200", *(["-ft4"] * fast)],
+                   check=True, capture_output=True)
+    with wave.open(str(name)) as file:
+        audio = np.frombuffer(file.readframes(file.getnframes()), np.int16) / 32_768
+    signal = hilbert(audio)
+    signal /= np.abs(signal).max()
+    # Stations begin 0.5 s into their slot.
+    signal = signal[np.argmax(np.abs(signal) > 0.5) :]
+    signal = np.concatenate((np.zeros(int((0.5 + late) * 12_000)), signal))
+    slot = 90_000 if fast else 180_000
+    signal = np.concatenate((signal, np.zeros(2 * slot)))[: slot + 6_000]
+    [event] = in_time(lambda emit, clock: Ft8(emit, "FT4" if fast else "FT8", clock),
+                      signals.on_air(signal, 12_000, 0, hiss_for(true_snr)))
+    assert event["text"] == "CQ OK1ABC JO70" and abs(event["snr"] - true_snr) <= 2
+
+
+@needs("wspr")
+def test_wspr():
+    two = signals.wspr("OK1ABC", "JO70", 23, 12_000, 1_480) + 0.5 * signals.wspr("G4XYZ", "IO91", 37, 12_000, 1_555)
+    signal = np.concatenate((two, np.zeros(12_000)))
+    events = in_time(Wspr, signals.on_air(signal, 12_000, 0, hiss_for(-18)))
+    found = {e["text"]: e for e in events}
+    assert set(found) == {"OK1ABC JO70 23", "G4XYZ IO91 37"}
+    first = found["OK1ABC JO70 23"]
+    assert abs(first["audio_hz"] - 1_480) <= 1 and abs(first["snr"] + 18) <= 2 and first["slot"] == 0
+    assert first["place"] == {"id": "OK1ABC", "lat": 50.5, "lon": 15.0, "detail": "JO70, 0.2 W"}
+
+
+@needs("wspr")
+def test_wspr_started_a_little_late():
+    signal = np.concatenate((signals.wspr("OK1ABC", "JO70", 23, 12_000, 1_500), np.zeros(12_000)))
+    signal = signals.on_air(signal, 12_000, 0, hiss_for(-10))
+    events, now = [], [4.0]
+    decoder = Wspr(events.append, clock=lambda: now[0])
+    for i in range(48_000, signal.size, 1_200):
+        now[0] = i / 12_000
+        decoder.process(signal[i : i + 1_200])
+    decoder.finish()
+    assert texts(events) == ["OK1ABC JO70 23"]
+
+
+@pytest.mark.parametrize("kind, text, found", [
+    ("ft8", "CQ OK1ABC JO70", ("OK1ABC", "JO70")), ("ft8", "CQ DX OK1ABC JO70", ("OK1ABC", "JO70")),
+    ("ft8", "DL1XYZ OK1ABC JO70", ("OK1ABC", "JO70")), ("ft8", "CQ OL100RAF", ("OL100RAF", "")),
+    ("ft4", "CQ TEST 3DA0RU KG53", ("3DA0RU", "KG53")), ("ft8", "CQ OK/DL1XYZ/P", ("OK/DL1XYZ/P", "")),
+    ("ft8", "DL1XYZ OK1ABC -12", None), ("ft8", "DL1XYZ OK1ABC RR73", None), ("ft8", "DL1XYZ <OK1ABC> JO70", None),
+    ("ft8", "CQ <...> JO70", None), ("ft8", "TNX BOB 73 GL", None), ("ft8", "CQ", None), ("ft8", "", None),
+    ("ft8", "CQ JO70", None), ("wspr", "OK1ABC JO70 23", ("OK1ABC", "JO70")), ("wspr", "PJ4/K1ABC 37", ("PJ4/K1ABC", "")),
+    ("wspr", "<OK1ABC> JO70FC 23", None), ("wspr", "nonsense", None),
+])
+def test_who_sent_it(kind, text, found):
+    assert places.sender(kind, text) == found
 
 
 def dmr_call(seconds, rate=48_000):

@@ -5,6 +5,7 @@ import contextlib
 import logging
 import math
 import time
+from typing import Callable
 from uuid import uuid4
 
 import numpy as np
@@ -142,7 +143,11 @@ class SdrPipeline:
         self._waterfall_task: asyncio.Task[None] | None = None
         self.demod_state = DemodState()
         self.source: CaptureSource = build_capture_source(self.ring, self.state, settings)
-        self.decoders = DecoderManager(settings.max_decoders, self._play_decoded)
+        self.decoders = DecoderManager(
+            settings.max_decoders, self._play_decoded, lambda kind, hz, event: self.heard(kind, hz, event)
+        )
+        # Set by the server: gets every decoded message, for reports.
+        self.heard: Callable[[str, int, dict[str, object]], None] = lambda kind, hz, event: None
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._seq = 0

@@ -25,6 +25,7 @@ QUEUE_BLOCKS = 40
 
 
 Play = Callable[[str, bytes], None]  # (listener, 48 kHz float samples)
+Heard = Callable[[str, int, dict[str, object]], None]  # (decoder, Hz, event)
 
 
 class TooManyDecoders(RuntimeError):
@@ -39,11 +40,12 @@ class Key:
 
 
 class Runner:
-    def __init__(self, spec: Spec, key: Key, play: Play):
+    def __init__(self, spec: Spec, key: Key, play: Play, heard: Heard):
         self.spec = spec
         self.key = key
         self.listeners: set[Subscription] = set()
         self._play = play
+        self._heard = heard
         self._blocks: queue.Queue[tuple[np.ndarray, int, int] | None] = queue.Queue(QUEUE_BLOCKS)
         self._loop = asyncio.get_running_loop()
         self._stopped = False
@@ -59,6 +61,7 @@ class Runner:
                 self._loop.call_soon_threadsafe(self._publish, event)
 
     def _publish(self, event: dict[str, object]) -> None:
+        self._heard(self.key.kind, self.key.hz, event)
         for listener in tuple(self.listeners):
             if event["type"] == "sound":
                 self._play(listener.cid, event["pcm"])
@@ -145,9 +148,11 @@ class Subscription:
 
 
 class DecoderManager:
-    def __init__(self, limit: int, play: Play = lambda cid, pcm: None):
+    def __init__(self, limit: int, play: Play = lambda cid, pcm: None,
+                 heard: Heard = lambda kind, hz, event: None):
         self._limit = limit
         self._play = play
+        self._heard = heard
         self._runners: dict[Key, Runner] = {}
         self._subscriptions: set[Subscription] = set()
 
@@ -188,7 +193,7 @@ class DecoderManager:
     def _attach(self, subscription: Subscription, key: Key) -> None:
         runner = self._runners.get(key)
         if runner is None:
-            runner = self._runners[key] = Runner(subscription.spec, key, self._play)
+            runner = self._runners[key] = Runner(subscription.spec, key, self._play, self._heard)
         subscription.runner = runner
         runner.add(subscription)
 

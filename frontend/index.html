@@ -318,6 +318,19 @@
       </div>
       <p class="place-now"><span id="placeNow"></span><button id="placeHide" type="button">Hide it</button></p>
       <p class="credit">City names: <a href="https://www.geonames.org" target="_blank" rel="noopener">GeoNames</a>, CC BY 4.0</p>
+      <h3>PSK Reporter</h3>
+      <p>Tells <a href="https://pskreporter.info" target="_blank" rel="noopener">pskreporter.info</a> which stations your receiver hears while somebody has FT8, FT4 or WSPR open. Everybody can see the name, the antenna text and the locator square there.</p>
+      <form id="reportForm">
+        <div class="admin-row">
+          <input id="reportName" type="text" placeholder="Callsign, or like W/SWL/BOSTON" aria-label="Callsign or listener name" maxlength="40" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+          <input id="reportAntenna" type="text" placeholder="Antenna (optional)" aria-label="Antenna, optional" maxlength="60" autocomplete="off" />
+        </div>
+        <p class="hint">No callsign? Make up a listener name that starts with your country's prefix. Never use somebody else's callsign.</p>
+        <div class="place-now">
+          <button id="reportToggle" class="secondary" type="submit">Start reporting</button>
+          <span id="reportState" role="status"></span>
+        </div>
+      </form>
     </dialog>
     <dialog id="endedDialog" class="login-dialog" aria-labelledby="endedText">
       <h2 id="endedText"></h2>

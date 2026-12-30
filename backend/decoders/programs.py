@@ -1,9 +1,12 @@
 """Decoders that are programs of their own; tools/build-decoders.sh builds them."""
 from __future__ import annotations
 
+import logging
 import re
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from pathlib import Path
@@ -14,6 +17,9 @@ from .adsb import AircraftTable
 from .base import Decoder, Emit, ProgramDecoder, TextLog, find_program, load_json, program_environment
 from . import places
 from .channel import FmDemodulator, RealResampler, to_int16
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class Multimon(ProgramDecoder):
@@ -259,73 +265,167 @@ class Hfdl(AircraftData):
         super().__init__(emit)
 
 
-class Ft8(Decoder):
-    """Everyone sends in the same time slots, so cut the audio at the clock."""
+class Slotted(Decoder):
+    """Everyone sends in the same time slots, so cut the signal at the clock.
+
+    The decoding of a slot runs beside the reception of the next one."""
 
     rate = 12_000
+    slot = 15.0  # seconds
+    enough = 0.8  # of a slot, to try
 
-    def __init__(self, emit: Emit, name: str = "FT8", clock=time.time):
+    def __init__(self, emit: Emit, clock=time.time):
         super().__init__(emit)
-        self._fast = name == "FT4"
-        self._slot = 7.5 if self._fast else 15.0
         self._clock = clock
         self._parts: list[np.ndarray] = []
         self._have = 0
         self._current: int | None = None
+        self._late = 0.0
         self._log = TextLog(emit, 200)
         self._child: subprocess.Popen[bytes] | None = None
+        self._worker: threading.Thread | None = None
         self._closed = False
 
     def reset(self) -> None:
         self._parts, self._have, self._current = [], 0, None
 
     def process(self, iq: np.ndarray) -> None:
-        # The dial frequency is the bottom edge: upper sideband is the positive half.
-        slot = int(self._clock() // self._slot)
+        now = self._clock()
+        slot = int(now // self.slot)
         if self._current is None:
-            self._current = slot
+            self._current, self._late = slot, now - slot * self.slot
         elif slot != self._current:
-            if self._have > 0.8 * self._slot * self.rate:
-                self._decode(np.concatenate(self._parts), self._current)
-            self._parts, self._have, self._current = [], 0, slot
+            if self._have > self.enough * self.slot * self.rate:
+                missed = np.zeros(int(self._late * self.rate), dtype=np.complex64)
+                self._decode_beside(np.concatenate((missed, *self._parts)), int(self._current * self.slot))
+            self._parts, self._have, self._current, self._late = [], 0, slot, 0.0
         self._parts.append(iq)
         self._have += iq.size
 
-    def _decode(self, iq: np.ndarray, slot: int) -> None:
-        spectrum = np.fft.fft(iq)
-        frequency = np.fft.fftfreq(iq.size, 1 / self.rate)
-        spectrum[(frequency < 100) | (frequency > 3_100)] = 0
-        audio = np.fft.ifft(spectrum).real[: int(self._slot * self.rate)]
-        audio *= 0.5 / max(1e-12, float(np.abs(audio).max()))
-        path = find_program("decode_ft8")
-        if path is None or self._closed:
+    def _decode_beside(self, iq: np.ndarray, start: int) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            LOGGER.warning("This computer is too slow: a time slot was not decoded")
             return
-        with tempfile.TemporaryDirectory(prefix="germsdr-") as folder:
-            name = Path(folder) / "slot.wav"
-            with wave.open(str(name), "wb") as file:
-                file.setnchannels(1)
-                file.setsampwidth(2)
-                file.setframerate(self.rate)
-                file.writeframes(to_int16(audio))
-            self._child = subprocess.Popen(
-                [path, *(["-ft4"] if self._fast else []), str(name)],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=program_environment(),
-            )
-            try:
-                output, _ = self._child.communicate(timeout=self._slot)
-            except subprocess.TimeoutExpired:
-                self._child.kill()
-                output, _ = self._child.communicate()
-        for text in output.decode("utf-8", errors="replace").splitlines():
-            match = re.match(r"\d{6} +([+-][\d.]+) +([+-][\d.]+) +(\d+) ~ +(.+)", text)
-            if match and "Error [" not in text:
-                words = match[4].strip()
-                self._log.add(words, places.from_ft8(words), audio_hz=int(match[3]), slot=int(slot * self._slot))
+        self._worker = threading.Thread(target=self._try, args=(iq, start), name="slot-decoder", daemon=True)
+        self._worker.start()
+
+    def _try(self, iq: np.ndarray, start: int) -> None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="germsdr-") as folder:
+                self.decode(iq, start, Path(folder))
+        except Exception:
+            if not self._closed:
+                LOGGER.exception("A time slot could not be decoded")
+
+    def decode(self, iq: np.ndarray, start: int, folder: Path) -> None:
+        raise NotImplementedError
+
+    def run(self, program: str, *arguments: str) -> list[str]:
+        path = find_program(program)
+        if path is None or self._closed:
+            return []
+        self._child = subprocess.Popen([path, *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       env=program_environment())
+        if self._closed:
+            self._child.kill()
+        try:
+            output, _ = self._child.communicate(timeout=self.slot)
+        except subprocess.TimeoutExpired:
+            self._child.kill()
+            output, _ = self._child.communicate()
+        return output.decode("utf-8", errors="replace").splitlines()
 
     def snapshot(self) -> list[dict[str, object]]:
         return self._log.events()
+
+    def finish(self) -> None:
+        if self._worker is not None:
+            self._worker.join(60)
 
     def abort(self) -> None:
         self._closed = True
         if self._child is not None and self._child.poll() is None:
             self._child.kill()
+
+    def close(self) -> None:
+        self.abort()
+        self.finish()
+
+
+class Ft8(Slotted):
+    def __init__(self, emit: Emit, name: str = "FT8", clock=time.time):
+        super().__init__(emit, clock)
+        self._fast = name == "FT4"
+        self.slot = 7.5 if self._fast else 15.0
+        # Width of a signal in Hz and how long it lasts.
+        self._shape = (83.3, 5.04) if self._fast else (50.0, 12.64)
+
+    def strength(self, power: np.ndarray, hz: float) -> int:
+        """Signal to noise in 2500 Hz, in dB, as every program for FT8 tells it.
+        ``power``: spectrum of the whole slot. (decode_ft8 only gives a score.)"""
+        step = self.rate / power.size
+        # The noise: what the quieter parts of the channel have in common.
+        blocks = power[int(200 / step) : int(3_000 / step)]
+        size = max(1, int(6.25 / step))
+        blocks = blocks[: blocks.size // size * size].reshape(-1, size).mean(axis=1)
+        noise = float(np.percentile(blocks, 35)) / step  # per Hz
+        width, seconds = self._shape
+        tone = width / 8 if not self._fast else width / 4
+        low = max(0, int((hz - tone / 2) / step))
+        band = power[low : low + int(width / step)]
+        signal = (float(band.sum()) - noise * width) * (self.slot / seconds)
+        if noise <= 0:
+            return 0
+        return max(-24, min(50, round(10 * np.log10(max(1e-4, signal / (noise * 2_500))))))
+
+    def decode(self, iq: np.ndarray, start: int, folder: Path) -> None:
+        # The dial frequency is the bottom edge: upper sideband is the positive half.
+        spectrum = np.fft.fft(iq)
+        power = np.abs(spectrum) ** 2
+        frequency = np.fft.fftfreq(iq.size, 1 / self.rate)
+        spectrum[(frequency < 100) | (frequency > 3_100)] = 0
+        audio = np.fft.ifft(spectrum).real[: int(self.slot * self.rate)]
+        if self._fast:
+            # decode_ft8 finds FT4 only up to 0.5 s late, and receiving takes time too.
+            audio = audio[int(0.35 * self.rate) :]
+        audio *= 0.5 / max(1e-12, float(np.abs(audio).max()))
+        name = folder / "slot.wav"
+        with wave.open(str(name), "wb") as file:
+            file.setnchannels(1)
+            file.setsampwidth(2)
+            file.setframerate(self.rate)
+            file.writeframes(to_int16(audio))
+        for text in self.run("decode_ft8", *(["-ft4"] if self._fast else []), str(name)):
+            match = re.match(r"\d{6} +([+-][\d.]+) +([+-][\d.]+) +(\d+) ~ +(.+)", text)
+            if match and "Error [" not in text:
+                words, hz = match[4].strip(), int(match[3])
+                self._log.add(words, places.from_ft8(words), audio_hz=hz, slot=start, snr=self.strength(power, hz))
+
+
+class Wspr(Slotted):
+    """Very weak beacons: callsign, locator and power, over two minutes."""
+
+    slot = 120.0
+    enough = 0.93  # the sending lasts 111 of the 120 seconds
+    RATE = 375  # what wsprd reads, with 1500 Hz in the middle
+
+    def __init__(self, emit: Emit, clock=time.time):
+        super().__init__(emit, clock)
+
+    def decode(self, iq: np.ndarray, start: int, folder: Path) -> None:
+        iq = iq[: int(self.slot * self.rate)]
+        iq = np.concatenate((iq, np.zeros(int(self.slot * self.rate) - iq.size, dtype=np.complex64)))
+        half = int(self.slot * self.RATE) // 2
+        middle = int(self.slot * 1_500)
+        cut = np.fft.fft(iq)[middle - half : middle + half]
+        narrow = np.fft.ifft(np.fft.ifftshift(cut)).astype(np.complex64)
+        narrow *= 1.0 / max(1e-12, float(np.abs(narrow).max()))
+        name = folder / "slot.c2"
+        # Its format: a name, minutes, dial frequency, samples with Q turned round.
+        name.write_bytes(b"000000_0000.c2" + struct.pack("<id", 2, 0.0) + np.conj(narrow).tobytes())
+        for text in self.run("wsprd", "-H", "-a", str(folder), str(name)):
+            match = re.match(r"\S+ +(-?\d+) +(-?[\d.]+) +([\d.]+) +-?\d+ +(.+)", text)
+            if match:
+                words = match[4].strip()
+                self._log.add(words, places.from_wspr(words), audio_hz=round(float(match[3]) * 1e6), slot=start,
+                              snr=int(match[1]))

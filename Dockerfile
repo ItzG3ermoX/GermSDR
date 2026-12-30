@@ -50,6 +50,11 @@ RUN if [ "$DIGITAL_VOICE" = 1 ]; then \
         apt-get update && apt-get install -y --no-install-recommends libpulse-dev \
         && DECODERS="mbelib dsd" sh /tmp/build-decoders.sh /opt/decoders; \
     fi
+# On its own, so the programs above stay cached. Without it only WSPR is missing.
+COPY tools/build-wspr.sh /tmp/
+RUN apt-get update && apt-get install -y --no-install-recommends gfortran \
+    && rm -rf /var/lib/apt/lists/* \
+    && (sh /tmp/build-wspr.sh /opt/decoders || echo "decoder wspr: FAILED")
 
 FROM python:3.11-slim-bookworm AS backend
 RUN apt-get update && apt-get install -y --no-install-recommends libusb-1.0-0 \

@@ -20,6 +20,7 @@ from . import cities
 from .config import Settings
 from .decoders import SPECS, TooManyDecoders
 from .pipeline import SdrPipeline
+from .reporter import NAME, Reporter, ReportSettings
 from .state import (
     VALID_MODES,
     RadioState,
@@ -60,6 +61,12 @@ class PlaceRequest(BaseModel):
     locator: str = Field(max_length=6, description="Such as JO70 or JO70FC; empty = not shown")
 
 
+class ReportRequest(BaseModel):
+    on: bool
+    name: str = Field(max_length=40, description="Callsign, or such as W/SWL/BOSTON")
+    antenna: str = Field(default="", max_length=60)
+
+
 class CityRequest(BaseModel):
     text: str = Field(max_length=60)
 
@@ -89,6 +96,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     pipeline = SdrPipeline(settings)
     auth = AdminAuth(settings.admin_password)
     visitors = Visitors(settings.data_dir)
+    reporter = Reporter(visitors.store.reports, visitors.store.locator[:4])
+    pipeline.heard = reporter.heard
     if not auth.login_available:
         LOGGER.warning(
             "SDR_ADMIN_PASSWORD is not set: only a browser on this computer "
@@ -98,14 +107,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await pipeline.start()
+        reporter.genuine = pipeline.source.name != "simulated"
+        reporter.start()
         try:
             yield
         finally:
+            await reporter.stop()
             await pipeline.stop()
 
     app = FastAPI(title="GermSDR WebSDR", version="1.0.0", lifespan=lifespan)
     app.state.pipeline = pipeline
     app.state.visitors = visitors
+    app.state.reporter = reporter
     app.add_middleware(VisitorGate, visitors=visitors, auth=auth)
 
     @app.get("/api/health")
@@ -249,6 +262,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "bans": visitors.bans(),
             "address": visitor_address(request),
             "locator": visitors.store.locator,
+            "reports": reporter.status(),
         }
 
     @app.post("/api/admin/kick")
@@ -290,7 +304,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if locator and not LOCATOR.fullmatch(locator):
             raise HTTPException(400, "A locator looks like JO70 or JO70FC")
         visitors.store.locator = locator
+        reporter.change(visitors.store.reports, locator)
         return {"locator": locator, "saved": visitors.store.save()}
+
+    @app.post("/api/admin/reports")
+    async def set_reports(req: ReportRequest, request: Request) -> dict[str, object]:
+        _require_admin(request)
+        name, antenna = req.name.strip().upper(), " ".join(req.antenna.split())
+        if name and not NAME.fullmatch(name):
+            raise HTTPException(400, "Use letters, digits and /, such as OK1ABC or OK/SWL/ANNA")
+        if req.on and not name:
+            raise HTTPException(400, "Type your callsign or a listener name first")
+        if req.on and not visitors.store.locator:
+            raise HTTPException(400, "Pick your city first")
+        visitors.store.reports = ReportSettings(req.on, name, antenna)
+        reporter.change(visitors.store.reports, visitors.store.locator)
+        return {**reporter.status(), "saved": visitors.store.save()}
 
     @app.websocket("/ws/waterfall")
     async def ws_waterfall(ws: WebSocket) -> None:

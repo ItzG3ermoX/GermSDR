@@ -153,7 +153,16 @@ long, where they are tuned and what they decode.
   come from [GeoNames](https://www.geonames.org) (CC BY 4.0, shortened by
   `tools/make-cities.py`).
 
-Bans and the locator are kept in `SDR_DATA_DIR` (Docker: the volume `germsdr-data`).
+- **PSK Reporter:** sends the stations heard in FT8, FT4 and WSPR to
+  [pskreporter.info](https://pskreporter.info), over UDP port 4739. Off by default.
+  It works while somebody has one of these decoders open and never with the
+  simulated receiver. A station is reported about once an hour per band. PSK
+  Reporter publishes the name, the antenna text, the locator square, and what was
+  heard when; it also sees the server's internet address. Without a callsign use a
+  listener name with your country's prefix, such as `W/SWL/BOSTON`. The square is
+  always the large one, such as JO70. FT8 strengths are measured by GermSDR.
+
+Bans, the locator and these settings are kept in `SDR_DATA_DIR` (Docker: the volume `germsdr-data`).
 Behind Cloudflare or nginx the visitor's address comes from the proxy's header,
 which is believed only if the proxy has a private address. The Rust server has none
 of this.
@@ -170,6 +179,7 @@ decoder, press one of its usual frequencies or tune yourself, and press
 | Morse, RTTY 45, weather RTTY 50 | text | built in |
 | SSTV (Martin, Scottie, Robot, PD), weather fax | pictures | built in |
 | FT8, FT4 | amateur radio messages | `decode_ft8` (ft8_lib) |
+| WSPR | very weak beacons with locator and power | `wsprd` |
 | APRS / packet, DTMF, ZVEI, EEA, CCIR | messages and call tones | `multimon-ng` |
 | ADS-B | aircraft with position, height, speed | `dump1090` |
 | ACARS, VDL2, HFDL | messages of aircraft | `acarsdec`, `dumpvdl2`, `dumphfdl` |
@@ -177,7 +187,7 @@ decoder, press one of its usual frequencies or tune yourself, and press
 | Sensors 433 / 868 | weather sensors, remotes, meters | `rtl_433` |
 | POCSAG, FLEX | pagers, admin only | `multimon-ng` |
 
-FT8, FT4, APRS, ADS-B, AIS and HFDL have a **Map** button: it shows who said
+FT8, FT4, WSPR, APRS, ADS-B, AIS and HFDL have a **Map** button: it shows who said
 where they are. The map button in the top bar opens the same map at any time and
 keeps the last stations after a decoder stops. An FT8 place is the middle of a locator square, so up to about
 100 km off. Map pictures come straight from openstreetmap.org to the visitor's
@@ -185,7 +195,8 @@ browser, only once the map is opened. No key is needed, but keep the credit on
 the map visible.
 
 - The Docker image builds the programs itself. On other Linux systems run
-  `sudo tools/build-decoders.sh /opt/decoders` (the packages it needs are listed
+  `sudo tools/build-decoders.sh /opt/decoders`, and `sudo sh tools/build-wspr.sh
+  /opt/decoders` for WSPR (the packages it needs are listed
   in the file). On Windows only the built-in ones work.
 - Another folder: `SDR_DECODER_DIR`. Decoders at once, for all listeners
   together: `SDR_MAX_DECODERS` (6; 0 turns them off). Listeners on the same

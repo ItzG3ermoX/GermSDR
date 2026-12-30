@@ -1133,6 +1133,12 @@ input[type="checkbox"] {
   font-size: 0.76rem;
 }
 .place-now button[hidden] { display: none; }
+.admin-dialog .hint { font-size: 0.72rem; color: var(--text-faint); }
+#reportState { font-size: 0.8rem; color: var(--text-dim); }
+#reportState.bad { color: #ff9d8a; }
+#reportState a { color: var(--accent); }
+#reportName, #reportAntenna { min-width: 0; }
+#reportName:disabled, #reportAntenna:disabled { opacity: 0.6; }
 .admin-dialog .credit { font-size: 0.7rem; color: var(--text-faint); }
 .admin-dialog a { color: inherit; }
 .admin-row {
