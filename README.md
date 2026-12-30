@@ -147,8 +147,11 @@ long, where they are tuned and what they decode.
 - **Ban** keeps an address out for an hour, a day, a week or for good. An IPv6 ban
   covers the whole /64 network. Everybody behind the same router or mobile
   provider address is banned together. You cannot ban your own address.
-- **Receiver on the map:** a locator square such as JO70 gives distances on the map
-  and in the FT8 list. Every visitor can see it. Empty hides it.
+- **Receiver on the map:** search for a city, and the map and the FT8 list show
+  distances. Only the city's locator square (such as JO70, about 140 by 110 km) is
+  saved, and every visitor can see it. The search runs on this server. City names
+  come from [GeoNames](https://www.geonames.org) (CC BY 4.0, shortened by
+  `tools/make-cities.py`).
 
 Bans and the locator are kept in `SDR_DATA_DIR` (Docker: the volume `germsdr-data`).
 Behind Cloudflare or nginx the visitor's address comes from the proxy's header,

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketDisconnect
 
+from backend import cities
 from backend.auth import AdminAuth, TooManyAttempts
 from backend.config import Settings
 from backend.dsp import DemodState, demodulate
@@ -140,6 +141,27 @@ def test_place_of_the_receiver(app):
         assert client_of(app, "203.0.113.9").get("/api/status").json()["locator"] == "JO70FC"
         assert admin.post("/api/admin/place", json={"locator": "Praha"}).status_code == 400
         assert admin.post("/api/admin/place", json={"locator": ""}).json()["locator"] == ""
+
+
+@pytest.mark.parametrize("text, name, square", [
+    ("Praha", "Prague", "JO70"), ("prah", "Prague", "JO70"), ("vídeň", "Vienna", "JN88"), ("prague", "Prague", "JO70"), ("PLZEN", "Pilsen", "JN69"), ("wien", "Vienna", "JN88"),
+    ("mnichov", "Munich", "JN58"), ("ceske bud", "České Budějovice", "JN78"), ("köln", "Köln", "JO30"),
+    ("new york", "New York City", "FN20"), ("berlin", "Berlin", "JO62"), ("łódź", "Łódź", "JO91"),
+])
+def test_city_search(text, name, square):
+    first = cities.search(text)[0]
+    assert (first["name"], first["locator"]) == (name, square)
+
+
+def test_city_suggestions(app):
+    assert "Prague" in [city["name"] for city in cities.search("pra")]
+    assert cities.search("ústí")[0]["name"] == "Ústí nad Labem"
+    assert "Jindřichův Hradec" in [city["name"] for city in cities.search("hradec")]
+    assert cities.search("a") == cities.search("  ") == cities.search("qqqqq") == []
+    with client_of(app, "203.0.113.1", admin=True) as admin:
+        reply = admin.post("/api/admin/cities", json={"text": "brno"}).json()
+        assert reply[0] == {"name": "Brno", "region": "South Moravian", "country": "CZ", "locator": "JN89"}
+        assert client_of(app, "203.0.113.9").post("/api/admin/cities", json={"text": "brno"}).status_code == 403
 
 
 def test_broken_or_unwritable_store(tmp_path):

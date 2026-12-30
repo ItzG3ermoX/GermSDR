@@ -309,11 +309,13 @@
         <button class="secondary" type="submit">Ban</button>
       </form>
       <h3>Receiver on the map</h3>
-      <p>Your locator square, such as JO70. The map then shows distances from it. Everybody can see it; leave it empty to hide it.</p>
-      <form id="placeForm" class="admin-row">
-        <input id="locatorInput" type="text" placeholder="JO70" aria-label="Locator" maxlength="6" autocomplete="off" />
-        <button class="secondary" type="submit">Save</button>
-      </form>
+      <p>Pick a city near you and the map shows distances. Only its locator square is saved, about 140 × 110 km, and everybody can see that square.</p>
+      <div class="city-search">
+        <input id="cityInput" type="text" role="combobox" aria-expanded="false" aria-controls="cityList" aria-autocomplete="list" aria-label="Search for a city" placeholder="Search for a city, or type a locator" maxlength="60" autocomplete="off" spellcheck="false" />
+        <ul id="cityList" role="listbox" aria-label="Cities" hidden></ul>
+      </div>
+      <p class="place-now"><span id="placeNow"></span><button id="placeHide" type="button">Hide it</button></p>
+      <p class="credit">City names: <a href="https://www.geonames.org" target="_blank" rel="noopener">GeoNames</a>, CC BY 4.0</p>
     </dialog>
     <dialog id="endedDialog" class="login-dialog" aria-labelledby="endedText">
       <h2 id="endedText"></h2>

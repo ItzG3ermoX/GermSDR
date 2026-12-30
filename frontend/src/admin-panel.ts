@@ -38,6 +38,113 @@ export function duration(seconds: number): string {
   return hours < 48 ? `${hours} h ${minutes % 60} min` : `${Math.floor(hours / 24)} days`;
 }
 
+interface City { name: string; region: string; country: string; locator: string }
+
+/** A search box with suggestions. Gives the locator square of the chosen city. */
+function setUpCitySearch(choose: (square: string) => void): { clear: () => void } {
+  const input = byId<HTMLInputElement>('cityInput');
+  const list = byId('cityList');
+  const countries = new Intl.DisplayNames(['en'], { type: 'region' });
+  let found: City[] = [];
+  let marked = -1;
+  let timer: number | undefined;
+  let question = 0;
+
+  function close(): void {
+    window.clearTimeout(timer);
+    question += 1; // an answer still on its way comes too late
+    found = [];
+    marked = -1;
+    list.hidden = true;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+
+  function take(city: City): void {
+    input.value = '';
+    close();
+    choose(city.locator);
+  }
+
+  function mark(index: number): void {
+    marked = index;
+    [...list.children].forEach((row, i) => row.setAttribute('aria-selected', String(i === index)));
+    if (index < 0) return;
+    input.setAttribute('aria-activedescendant', `city-${index}`);
+    list.children[index].scrollIntoView({ block: 'nearest' });
+  }
+
+  function show(cities: City[]): void {
+    found = cities;
+    list.replaceChildren(...cities.map((city, i) => {
+      const row = make('li');
+      row.id = `city-${i}`;
+      row.setAttribute('role', 'option');
+      let country = city.country;
+      try { country = countries.of(city.country) ?? country; } catch { /* unknown code: show it */ }
+      const where = [city.region === city.name ? '' : city.region, country].filter(Boolean).join(', ');
+      row.append(make('b', city.name), make('span', where), make('i', city.locator));
+      row.addEventListener('pointerdown', (event) => event.preventDefault()); // keeps the box focused
+      row.addEventListener('click', () => take(city));
+      return row;
+    }));
+    if (!cities.length) list.append(make('li', 'No city found. Try a larger one nearby.', 'nobody'));
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    mark(cities.length ? 0 : -1);
+    list.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function search(): Promise<void> {
+    const text = input.value.trim();
+    question += 1;
+    const own = question;
+    // Only the large square, even if somebody types an exact locator.
+    const square = /^([a-r]{2}\d{2})([a-x]{2})?$/i.exec(text)?.[1].toUpperCase();
+    if (square) {
+      show([{ name: `Square ${square}`, region: '', country: '', locator: square }]);
+      return;
+    }
+    if (text.length < 2) {
+      close();
+      return;
+    }
+    try {
+      const response = await fetch('/api/admin/cities', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }),
+      });
+      if (response.ok && own === question) show((await response.json()) as City[]);
+    } catch {
+      // Offline for a moment: the next letter asks again.
+    }
+  }
+
+  input.addEventListener('input', () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void search(), 150);
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !list.hidden) {
+      event.preventDefault(); // closes the list, not the whole menu
+      close();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (found[marked]) take(found[marked]);
+    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && found.length) {
+      event.preventDefault();
+      mark((marked + (event.key === 'ArrowDown' ? 1 : -1) + found.length) % found.length);
+    }
+  });
+  input.addEventListener('focus', () => {
+    // The server reads its list of cities now, so the first search is quick.
+    void fetch('/api/admin/cities', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":""}',
+    }).catch(() => undefined);
+  });
+  input.addEventListener('blur', close);
+  return { clear: () => { input.value = ''; close(); } };
+}
+
 export function setUpAdminPanel(
   postJson: (path: string, body: unknown) => Promise<void>, changed: () => void,
 ): { show: (admin: boolean) => void } {
@@ -46,7 +153,7 @@ export function setUpAdminPanel(
   const list = byId('visitorList');
   const bans = byId('banList');
   const message = byId('adminMessage');
-  const locator = byId<HTMLInputElement>('locatorInput');
+  const citySearch = setUpCitySearch((square) => void savePlace(square));
   const address = byId<HTMLInputElement>('banAddress');
   const time = byId<HTMLSelectElement>('banTime');
   let timer: number | undefined;
@@ -138,7 +245,8 @@ export function setUpAdminPanel(
       say('Cannot load the list right now', true);
       return;
     }
-    if (document.activeElement !== locator && !locator.dataset.edited) locator.value = last.locator;
+    byId('placeNow').textContent = last.locator ? `Now shown: ${last.locator}` : 'Your receiver is not on the map.';
+    byId('placeHide').hidden = !last.locator;
     // Do not swap a button away from under the finger that presses it.
     if (!list.matches(':active')) draw();
   }
@@ -146,7 +254,7 @@ export function setUpAdminPanel(
   gear.addEventListener('click', () => {
     say('');
     asking = '';
-    delete locator.dataset.edited;
+    citySearch.clear();
     dialog.showModal();
     void refresh();
     timer = window.setInterval(() => void refresh(), REFRESH_MS);
@@ -154,13 +262,10 @@ export function setUpAdminPanel(
   dialog.addEventListener('close', () => window.clearInterval(timer));
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
   byId('adminClose').addEventListener('click', () => dialog.close());
-  locator.addEventListener('input', () => { locator.dataset.edited = '1'; });
-  byId('placeForm').addEventListener('submit', (event) => {
-    event.preventDefault();
-    const value = locator.value.trim();
-    delete locator.dataset.edited;
-    void act('/api/admin/place', { locator: value }, value ? 'Saved. The map now shows distances.' : 'The receiver is no longer on the map.');
-  });
+  function savePlace(square: string): Promise<void> {
+    return act('/api/admin/place', { locator: square }, square ? `Saved: square ${square}` : 'Your receiver is no longer on the map');
+  }
+  byId('placeHide').addEventListener('click', () => void savePlace(''));
   byId('banForm').addEventListener('submit', (event) => {
     event.preventDefault();
     const value = address.value.trim();

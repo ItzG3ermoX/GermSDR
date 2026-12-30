@@ -1080,6 +1080,59 @@ input[type="checkbox"] {
   border-color: #5c2f2a;
   color: #ffb3a3;
 }
+.admin-dialog .city-search input { margin: 0; }
+#cityList {
+  max-height: 264px;
+  margin: 4px 0 0;
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid #28404f;
+  border-radius: 9px;
+  background: #071019;
+  list-style: none;
+}
+#cityList li {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+#cityList li:hover { background: #0e1f2b; }
+#cityList li[aria-selected='true'] { background: #14313c; }
+#cityList span {
+  flex: 1 1 auto;
+  color: var(--text-dim);
+}
+#cityList i {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-style: normal;
+}
+#cityList .nobody {
+  color: var(--text-faint);
+  cursor: default;
+}
+.admin-dialog .place-now {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0 4px;
+}
+.place-now button {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid #22394a;
+  border-radius: 7px;
+  background: #122230;
+  color: #cfe0ea;
+  font-size: 0.76rem;
+}
+.place-now button[hidden] { display: none; }
+.admin-dialog .credit { font-size: 0.7rem; color: var(--text-faint); }
+.admin-dialog a { color: inherit; }
 .admin-row {
   display: flex;
   gap: 8px;

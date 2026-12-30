@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .auth import COOKIE_NAME, SESSION_SECONDS, AdminAuth, TooManyAttempts, is_https
+from . import cities
 from .config import Settings
 from .decoders import SPECS, TooManyDecoders
 from .pipeline import SdrPipeline
@@ -57,6 +58,10 @@ class UnbanRequest(BaseModel):
 
 class PlaceRequest(BaseModel):
     locator: str = Field(max_length=6, description="Such as JO70 or JO70FC; empty = not shown")
+
+
+class CityRequest(BaseModel):
+    text: str = Field(max_length=60)
 
 
 class TuneRequest(BaseModel):
@@ -272,6 +277,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not visitors.unban(req.address):
             raise HTTPException(404, "This address is not banned")
         return {"ok": True}
+
+    @app.post("/api/admin/cities")  # POST: addresses end up in logs, this does not
+    async def find_cities(req: CityRequest, request: Request) -> list[dict[str, str]]:
+        _require_admin(request)
+        return await asyncio.to_thread(cities.search, req.text)
 
     @app.post("/api/admin/place")
     async def set_place(req: PlaceRequest, request: Request) -> dict[str, object]:
