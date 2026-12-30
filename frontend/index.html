@@ -44,7 +44,9 @@
             <div class="rx-tuned">
               <span id="freqReadout" class="freq-big">100.800 MHz</span>
               <span class="rx-mode"><span id="modeReadout">WBFM</span> · <span id="bwReadout">15 kHz</span></span>
+              <span id="recordTime" class="record-time" hidden></span>
             </div>
+            <button id="recordButton" class="record-btn" type="button" title="Record" aria-label="Record" aria-pressed="false"><i></i></button>
             <button id="audioButton" class="primary audio-btn" type="button">
               <span data-lucide="volume-2"></span>
               Listen
@@ -271,6 +273,7 @@
             <li><b>Bandwidth:</b> drag either end of the yellow marker on the ruler.</li>
             <li><b>Fine-tune:</b> drag the middle of the yellow marker, or turn the wheel over a digit.</li>
             <li><b>Zoom:</b> wheel or two fingers.</li>
+            <li><b>Record:</b> the red button records what you hear. Press it again to download the .wav file.</li>
             <li><b>Map:</b> the map button at the top shows stations from FT8, aircraft, ships and similar decoders.</li>
             <li><b>Decode:</b> station names, Morse, pictures, aircraft and more in the Decode tab.</li>
             <li><b>Own labels:</b> tune to a station and press Label. They stay in this browser.</li>

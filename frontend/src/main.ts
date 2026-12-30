@@ -1,5 +1,6 @@
 import { setUpAdminPanel } from './admin-panel';
 import { setUpDecoders } from './decoder';
+import { LONGEST_SECONDS, Recorder } from './recorder';
 import './styles.css';
 import { WaterfallRenderer } from './waterfall';
 import { SpectrumView } from './spectrum';
@@ -1602,8 +1603,60 @@ ui.autoContrast.addEventListener('change', () => {
   }
 });
 
-ui.audioButton.addEventListener('click', async () => {
+let recorder: Recorder | undefined;
+const recordButton = document.getElementById('recordButton') as HTMLButtonElement;
+const recordTime = document.getElementById('recordTime')!;
+
+function showRecording(): void {
+  const label = recorder ? 'Stop and save the recording' : 'Record';
+  recordButton.setAttribute('aria-pressed', String(!!recorder));
+  recordButton.setAttribute('aria-label', label);
+  recordButton.title = label;
+  recordTime.hidden = !recorder;
+  ui.modeReadout.parentElement!.hidden = !!recorder;
+  if (!recorder) return;
+  const seconds = Math.floor(recorder.seconds);
+  const minutes = String(Math.floor(seconds / 60) % 60).padStart(seconds >= 3_600 ? 2 : 1, '0');
+  const text = `REC ${seconds >= 3_600 ? `${Math.floor(seconds / 3_600)}:` : ''}${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+  if (recordTime.textContent !== text) recordTime.textContent = text;
+}
+
+function stopRecording(): void {
+  const finished = recorder;
+  recorder = undefined;
+  showRecording();
+  if (finished && !finished.save()) showNotice('Nothing was received, so there is no recording');
+}
+
+recordButton.addEventListener('click', async () => {
+  if (recorder) {
+    stopRecording();
+    return;
+  }
+  if (!audio) await startAudio();
+  if (!audio || recorder) return;
+  recorder = new Recorder(`${(tunedFreq / 1e6).toFixed(4)}MHz_${ui.modeReadout.textContent}`);
+  showRecording();
+});
+
+window.addEventListener('beforeunload', (event) => {
+  if (recorder) event.preventDefault(); // the browser asks before it throws it away
+});
+
+function heard(pcm: ArrayBuffer): void {
+  if (!recorder) return;
+  recorder.add(pcm);
+  if (recorder.seconds >= LONGEST_SECONDS) {
+    stopRecording();
+    showNotice('The recording was saved: two hours is the longest');
+  } else {
+    showRecording();
+  }
+}
+
+ui.audioButton.addEventListener('click', () => {
   if (audio) {
+    if (recorder) stopRecording();
     audio.close();
     audio = undefined;
     gainNode = undefined;
@@ -1611,12 +1664,15 @@ ui.audioButton.addEventListener('click', async () => {
     refreshIcons();
     return;
   }
+  void startAudio();
+});
 
+async function startAudio(): Promise<void> {
   if (audioStarting) return;
   audioStarting = true;
   ui.audioButton.disabled = true;
   try {
-    const client = await connectAudio();
+    const client = await connectAudio(heard);
     await client.ctx.resume();
     audio = client;
 
@@ -1635,7 +1691,7 @@ ui.audioButton.addEventListener('click', async () => {
     audioStarting = false;
     ui.audioButton.disabled = false;
   }
-});
+}
 
 // --------------------------------------------------------------------------
 // Keyboard shortcuts

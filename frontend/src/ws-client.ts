@@ -112,7 +112,8 @@ export interface AudioClient {
   close: () => void;
 }
 
-export async function connectAudio(): Promise<AudioClient> {
+/** ``heard`` gets every packet of samples before it is played. */
+export async function connectAudio(heard: (pcm: ArrayBuffer) => void): Promise<AudioClient> {
   // Browsers offer AudioWorklet only on https:// pages and on localhost.
   if (!window.isSecureContext) {
     throw new Error('Audio needs HTTPS. Open this page over https:// (or on localhost).');
@@ -158,6 +159,7 @@ export async function connectAudio(): Promise<AudioClient> {
     w.binaryType = 'arraybuffer';
     w.onmessage = (event) => {
       const pcm = event.data as ArrayBuffer;
+      heard(pcm);
       node.port.postMessage({ pcm }, [pcm]);
     };
     w.onclose = (event) => {

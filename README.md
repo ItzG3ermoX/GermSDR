@@ -167,6 +167,14 @@ Behind Cloudflare or nginx the visitor's address comes from the proxy's header,
 which is believed only if the proxy has a private address. The Rust server has none
 of this.
 
+## Recording
+
+The red button next to **Listen** records what you hear; press it again (or
+**Stop**) and the browser downloads a .wav file: 48 kHz, 16 bit, mono, about 6 MB
+per minute and two hours at most. The name holds the start time (UTC), frequency
+and mode. It is made in the visitor's browser and never stored on the server. The
+volume slider does not change it, retuning and squelch do.
+
 ## Decoders
 
 The **Decode** tab reads digital signals out of the received band. Pick a
