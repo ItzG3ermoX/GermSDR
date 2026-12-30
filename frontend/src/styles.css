@@ -954,6 +954,140 @@ input[type="checkbox"] {
 
 /* ----------------------------- phones ----------------------------- */
 
+/* ------------------------- bandwidth, admin menu ------------------------- */
+
+.passband-row {
+  display: flex;
+  gap: 7px;
+}
+.unit-box {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  min-width: 0;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #071019;
+  color: var(--text-faint);
+  font-size: 0.73rem;
+  white-space: nowrap;
+}
+.unit-box[hidden] { display: none; }
+.unit-box:focus-within { border-color: var(--accent); }
+.unit-box i { font-style: normal; }
+.unit-box input[type='text'] {
+  flex: 1 1 0;
+  height: 36px;
+  padding: 0 5px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font-family: var(--mono);
+  text-align: right;
+}
+.passband-row button {
+  display: inline-flex;
+  flex: 0 0 38px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #22394a;
+  border-radius: 8px;
+  background: #122230;
+  color: #cfe0ea;
+}
+.passband-row button svg { width: 16px; height: 16px; }
+.icon-btn[hidden] { display: none; }
+
+.admin-dialog {
+  width: min(640px, calc(100vw - 20px));
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+}
+.admin-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.admin-dialog h2 { margin: 0; }
+.admin-dialog h3 {
+  margin: 20px 0 8px;
+  font-size: 0.86rem;
+}
+.admin-dialog p { margin: 0 0 8px; }
+.admin-dialog .admin-message {
+  min-height: 1.4em;
+  margin: 4px 0 8px;
+  color: var(--accent);
+}
+.admin-dialog .admin-message.bad { color: #ffb3a3; }
+.visitor-list,
+.ban-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.visitor-list li,
+.ban-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border-soft);
+  font-size: 0.8rem;
+}
+.visitor-who,
+.visitor-about,
+.visitor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.visitor-who { flex: 1 1 50%; }
+.visitor-about {
+  order: 3;
+  flex: 1 1 100%;
+  color: var(--text-dim);
+}
+.visitor-who b,
+.ban-list b {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.ban-list span { flex: 1 1 auto; color: var(--text-dim); }
+.ban-list .nobody { color: var(--text-faint); }
+.admin-dialog .tag {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: #16293a;
+  color: var(--text-dim);
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+.admin-dialog .tag.own { color: var(--accent); }
+.admin-dialog li button {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid #22394a;
+  border-radius: 7px;
+  background: #122230;
+  color: #cfe0ea;
+  font-size: 0.76rem;
+}
+.admin-dialog li button.danger {
+  border-color: #5c2f2a;
+  color: #ffb3a3;
+}
+.admin-row {
+  display: flex;
+  gap: 8px;
+}
+.admin-dialog .admin-row :is(input, select) { margin: 0; }
+.admin-row select { flex: 0 0 104px; }
+.admin-row button { padding: 0 16px; }
+
 /* ------------------------------ decoders ------------------------------ */
 
 .dec-presets {
@@ -1055,6 +1189,12 @@ input[type="checkbox"] {
 .dec-view[hidden] {
   display: none;
 }
+.dec-line em {
+  margin-left: 10px;
+  color: var(--accent);
+  font-style: normal;
+  white-space: nowrap;
+}
 .dec-panel.with-map {
   width: min(860px, calc(100% - 392px));
   height: 520px;
@@ -1085,6 +1225,14 @@ input[type="checkbox"] {
 }
 .map-dot {
   clip-path: circle(5px);
+}
+.map-home {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border: 4px solid var(--accent);
+  border-radius: 50%;
+  background: #04201c;
 }
 .map-arrow {
   clip-path: polygon(50% 0, 88% 100%, 50% 76%, 12% 100%);
@@ -1305,4 +1453,16 @@ input[type="checkbox"] {
   .clock {
     display: none;
   }
+}
+
+/* The decoder window over the whole page, above the controls. */
+.dec-panel.large {
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  z-index: 30;
+  width: auto;
+  height: auto;
+  max-height: none;
 }

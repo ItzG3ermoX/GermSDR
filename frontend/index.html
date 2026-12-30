@@ -17,6 +17,7 @@
         </div>
         <span id="clientReadout" class="clients">0 clients</span>
         <button id="helpButton" class="icon-btn" type="button" title="Help" aria-label="Help"><i data-lucide="circle-question-mark"></i></button>
+        <button id="gearButton" class="icon-btn" type="button" title="Visitors and settings" aria-label="Visitors and settings" hidden><i data-lucide="settings"></i></button>
         <button id="adminButton" class="admin-btn" type="button">Log in</button>
       </header>
 
@@ -114,10 +115,14 @@
             </div>
               <div class="field">
               <div class="field-head">
-                <span id="bwLabel" class="field-label">Bandwidth</span>
-                <output id="bwOutput">15 kHz</output>
+                <span class="field-label">Bandwidth</span>
+                <span id="bwRange" class="field-label"></span>
               </div>
-              <input id="bwSlider" type="range" min="5" max="15" step="1" value="15" aria-labelledby="bwLabel" />
+              <div class="passband-row">
+                <label class="unit-box" id="lowCutBox" title="Cuts away everything below, such as hum" hidden><span>Low cut</span><input id="lowCutInput" type="text" inputmode="numeric" autocomplete="off" /><i>Hz</i></label>
+                <label class="unit-box"><span id="bwLabel">Width</span><input id="bwInput" type="text" inputmode="decimal" autocomplete="off" /><i>kHz</i></label>
+                <button id="bwReset" type="button" title="Back to the usual bandwidth" aria-label="Back to the usual bandwidth"><i data-lucide="rotate-ccw"></i></button>
+              </div>
             </div>
             </div>
 
@@ -248,6 +253,7 @@
             <h2 id="decoderTitle"></h2>
             <span id="decoderState" class="dec-state" role="status"></span>
             <button id="decoderView" class="dec-view" type="button" aria-pressed="false" hidden>Map</button>
+            <button id="decoderExpand" class="icon-btn" type="button" title="Larger or smaller" aria-label="Larger or smaller" aria-pressed="false"><i data-lucide="maximize-2"></i></button>
             <button id="decoderClear" class="icon-btn" type="button" title="Clear" aria-label="Clear"><i data-lucide="eraser"></i></button>
             <button id="decoderClose" class="icon-btn" type="button" title="Stop and close" aria-label="Stop and close"><i data-lucide="x"></i></button>
           </header>
@@ -261,7 +267,8 @@
           <ul>
             <li><b>Tune:</b> click the waterfall, the spectrum or a station label.</li>
             <li><b>Move:</b> drag the waterfall or the ruler.</li>
-            <li><b>Fine-tune:</b> drag the yellow marker, or turn the wheel over a digit.</li>
+            <li><b>Bandwidth:</b> drag either end of the yellow marker on the ruler.</li>
+            <li><b>Fine-tune:</b> drag the middle of the yellow marker, or turn the wheel over a digit.</li>
             <li><b>Zoom:</b> wheel or two fingers.</li>
             <li><b>Decode:</b> station names, Morse, pictures, aircraft and more in the Decode tab.</li>
             <li><b>Own labels:</b> tune to a station and press Label. They stay in this browser.</li>
@@ -286,6 +293,31 @@
           <button id="loginSubmit" class="primary" type="submit">Log in</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="adminDialog" class="login-dialog admin-dialog" aria-labelledby="adminTitle">
+      <header>
+        <h2 id="adminTitle">Visitors <span id="visitorCount" class="tag"></span></h2>
+        <button id="adminClose" class="icon-btn" type="button" aria-label="Close"><i data-lucide="x"></i></button>
+      </header>
+      <p id="adminMessage" class="admin-message" role="status"></p>
+      <ul id="visitorList" class="visitor-list"></ul>
+      <h3>Banned addresses</h3>
+      <ul id="banList" class="ban-list"></ul>
+      <form id="banForm" class="admin-row">
+        <input id="banAddress" type="text" placeholder="IP address" aria-label="IP address to ban" maxlength="60" autocomplete="off" />
+        <select id="banTime" aria-label="How long"></select>
+        <button class="secondary" type="submit">Ban</button>
+      </form>
+      <h3>Receiver on the map</h3>
+      <p>Your locator square, such as JO70. The map then shows distances from it. Everybody can see it; leave it empty to hide it.</p>
+      <form id="placeForm" class="admin-row">
+        <input id="locatorInput" type="text" placeholder="JO70" aria-label="Locator" maxlength="6" autocomplete="off" />
+        <button class="secondary" type="submit">Save</button>
+      </form>
+    </dialog>
+    <dialog id="endedDialog" class="login-dialog" aria-labelledby="endedText">
+      <h2 id="endedText"></h2>
+      <div class="login-actions"><button id="endedReload" class="primary" type="button">Open the page again</button></div>
     </dialog>
     <dialog id="labelDialog" class="login-dialog" aria-labelledby="labelTitle">
       <form id="labelForm" method="dialog">

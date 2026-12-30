@@ -24,3 +24,5 @@ backend/libgermsdr_dsp.dylib
 *.log
 # Local secrets (SDR_ADMIN_PASSWORD).
 .env
+# Bans and local settings
+/data/

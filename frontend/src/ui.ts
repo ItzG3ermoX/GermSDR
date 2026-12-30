@@ -15,8 +15,12 @@ export interface UiElements {
   frequencyUnit: HTMLSelectElement;
   tuneButton: HTMLButtonElement;
   modeSegments: HTMLElement;
-  bwSlider: HTMLInputElement;
-  bwOutput: HTMLOutputElement;
+  bwInput: HTMLInputElement;
+  lowCutInput: HTMLInputElement;
+  lowCutBox: HTMLElement;
+  bwRange: HTMLElement;
+  bwReset: HTMLButtonElement;
+  endedDialog: HTMLDialogElement;
   gainSlider: HTMLInputElement;
   gainOutput: HTMLOutputElement;
   squelchSlider: HTMLInputElement;
@@ -111,8 +115,12 @@ export function getUi(): UiElements {
     frequencyUnit: byId<HTMLSelectElement>('frequencyUnit'),
     tuneButton: byId<HTMLButtonElement>('tuneButton'),
     modeSegments: byId<HTMLElement>('modeSegments'),
-    bwSlider: byId<HTMLInputElement>('bwSlider'),
-    bwOutput: byId<HTMLOutputElement>('bwOutput'),
+    bwInput: byId<HTMLInputElement>('bwInput'),
+    lowCutInput: byId<HTMLInputElement>('lowCutInput'),
+    lowCutBox: byId<HTMLElement>('lowCutBox'),
+    bwRange: byId<HTMLElement>('bwRange'),
+    bwReset: byId<HTMLButtonElement>('bwReset'),
+    endedDialog: byId<HTMLDialogElement>('endedDialog'),
     gainSlider: byId<HTMLInputElement>('gainSlider'),
     gainOutput: byId<HTMLOutputElement>('gainOutput'),
     squelchSlider: byId<HTMLInputElement>('squelchSlider'),

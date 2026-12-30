@@ -1,5 +1,7 @@
 import * as L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { bearing, distanceKm, kmText, shortestWay } from './geo';
+import type { Point } from './geo';
 
 // Names and notes come from the air: they are only ever added as text.
 
@@ -17,12 +19,15 @@ function icon(course: number | undefined): L.DivIcon {
   return L.divIcon({ html: drawn, className: '', iconSize: [16, 16] });
 }
 
-function details(place: Place): HTMLElement {
+const FADE_SECONDS = 3_600;
+
+function details(place: Place, home: Point | null): HTMLElement {
   const box = document.createElement('div');
   const name = document.createElement('b');
   name.textContent = place.id;
   box.append(name);
-  for (const text of [place.detail, `heard ${new Date(place.seen * 1000).toISOString().slice(11, 19)} UTC`]) {
+  const way = home && `${kmText(distanceKm(home, place))}, direction ${Math.round(bearing(home, place))}°`;
+  for (const text of [place.detail, way, `heard ${new Date(place.seen * 1000).toISOString().slice(11, 19)} UTC`]) {
     if (!text) continue;
     const line = document.createElement('div');
     line.textContent = text;
@@ -34,6 +39,9 @@ function details(place: Place): HTMLElement {
 export class PlaceMap {
   private readonly map: L.Map;
   private readonly shown = new Map<string, Shown>();
+  private home: Point | null = null;
+  private homeMarker: L.Marker | null = null;
+  private way: L.Polyline | null = null;
   private follow = true; // until the user looks somewhere on their own
 
   constructor(private readonly root: HTMLElement) {
@@ -48,11 +56,37 @@ export class PlaceMap {
       root.addEventListener(kind, () => { this.follow = false; }, { capture: true, passive: true });
     }
     this.map.on('zoomend', () => this.tidyNames());
+    this.map.on('popupopen', (event) => {
+      const at = event.popup.getLatLng();
+      if (!this.home || !at) return;
+      this.way = L.polyline(shortestWay({ lat: at.lat, lon: at.lng }, this.home), {
+        color: '#2dd9c0', weight: 2, opacity: 0.85, dashArray: '5 5', interactive: false,
+      }).addTo(this.map);
+    });
+    this.map.on('popupclose', () => {
+      this.way?.remove();
+      this.way = null;
+    });
     new ResizeObserver(() => {
       if (!root.clientWidth) return;
       this.map.invalidateSize();
       this.fit();
     }).observe(root);
+  }
+
+  /** Where the receiver is; distances are measured from there. */
+  setHome(home: Point | null): void {
+    this.map.closePopup();
+    this.home = home;
+    this.homeMarker?.remove();
+    this.homeMarker = null;
+    if (!home) return;
+    const drawn = document.createElement('i');
+    drawn.className = 'map-home';
+    this.homeMarker = L.marker([home.lat, home.lon], {
+      icon: L.divIcon({ html: drawn, className: '', iconSize: [18, 18] }), title: 'This receiver', alt: 'This receiver', zIndexOffset: 1000,
+    }).addTo(this.map);
+    this.fit();
   }
 
   clear(): void {
@@ -73,7 +107,7 @@ export class PlaceMap {
         marker.bindTooltip(() => document.createTextNode(place.id) as unknown as HTMLElement, {
           permanent: true, direction: 'right', offset: [7, 0], className: 'map-name',
         });
-        marker.bindPopup(() => details(this.shown.get(place.id)?.place ?? place));
+        marker.bindPopup(() => details(this.shown.get(place.id)?.place ?? place, this.home));
         marker.addTo(this.map);
         this.shown.set(place.id, { marker, place, heading });
         added = true;
@@ -82,6 +116,11 @@ export class PlaceMap {
       if (old.place.lat !== place.lat || old.place.lon !== place.lon) old.marker.setLatLng([place.lat, place.lon]);
       if (old.heading !== heading) old.marker.setIcon(icon(heading));
       this.shown.set(place.id, { marker: old.marker, place, heading });
+    }
+    // Heard long ago: paler.
+    const now = Date.now() / 1000;
+    for (const { marker, place } of this.shown.values()) {
+      marker.setOpacity(Math.max(0.4, 1 - (0.6 * (now - place.seen)) / FADE_SECONDS));
     }
     for (const id of gone) {
       this.shown.get(id)!.marker.remove();
@@ -106,6 +145,7 @@ export class PlaceMap {
   private fit(): void {
     if (!this.follow || !this.shown.size || !this.root.clientWidth) return;
     const bounds = L.latLngBounds([...this.shown.values()].map((s) => s.marker.getLatLng()));
+    if (this.home) bounds.extend([this.home.lat, this.home.lon]);
     this.map.fitBounds(bounds, { padding: [36, 36], maxZoom: 9, animate: false });
   }
 }

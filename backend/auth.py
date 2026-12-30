@@ -19,6 +19,7 @@ COOKIE_NAME = "germsdr_admin"
 SESSION_SECONDS = 30 * 24 * 3600
 MIN_PASSWORD_LENGTH = 8
 MAX_ATTEMPTS = 10
+MAX_ATTEMPTS_PER_PROXY = 60  # all visitors that come through one
 ATTEMPT_WINDOW_SECONDS = 60.0
 
 LOCAL_PEERS = {"127.0.0.1", "::1"}
@@ -48,22 +49,32 @@ class AdminAuth:
             return self.valid_token(conn.cookies.get(COOKIE_NAME, ""))
         return _is_local(conn)
 
-    def login(self, peer: str, password: str) -> str | None:
-        """Return a session token, or None for a wrong password."""
+    def login(self, visitor: str, password: str, proxy: str = "") -> str | None:
+        """Return a session token, or None for a wrong password.
+
+        A visitor's address told by a proxy could be made up by somebody on the
+        local network, so the proxy itself has a limit, too."""
         now = time.monotonic()
-        attempts = self._attempts.setdefault(peer, deque())
-        while attempts and now - attempts[0] > ATTEMPT_WINDOW_SECONDS:
-            attempts.popleft()
-        if len(attempts) >= MAX_ATTEMPTS:
-            raise TooManyAttempts
-        attempts.append(now)
+        limits = [(visitor, MAX_ATTEMPTS)]
+        if proxy and proxy != visitor:
+            limits.append((f"via {proxy}", MAX_ATTEMPTS_PER_PROXY))
+        counted = []
+        for name, limit in limits:
+            attempts = self._attempts.setdefault(name, deque())
+            while attempts and now - attempts[0] > ATTEMPT_WINDOW_SECONDS:
+                attempts.popleft()
+            if len(attempts) >= limit:
+                raise TooManyAttempts
+            counted.append(attempts)
+        for attempts in counted:
+            attempts.append(now)
         if len(self._attempts) > 1_000:
             self._attempts = {
-                p: a for p, a in self._attempts.items() if now - a[-1] <= ATTEMPT_WINDOW_SECONDS
+                p: a for p, a in self._attempts.items() if a and now - a[-1] <= ATTEMPT_WINDOW_SECONDS
             }
         if not self.login_available or not hmac.compare_digest(password.encode(), self._password):
             return None
-        attempts.clear()
+        counted[0].clear()
         return self._sign(int(time.time()) + SESSION_SECONDS)
 
     def _sign(self, expires: int) -> str:

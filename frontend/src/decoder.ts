@@ -1,4 +1,6 @@
-import { CLIENT_ID } from './ws-client';
+import { distanceKm, kmText, locatorCentre } from './geo';
+import type { Point } from './geo';
+import { CLIENT_ID, endedByAdmin } from './ws-client';
 import type { Place, PlaceMap } from './place-map';
 
 // Decoded text comes from the air: anybody can send anything. It is only ever
@@ -46,7 +48,7 @@ function bytes(data: string): Uint8Array {
   return Uint8Array.from(atob(data), (letter) => letter.charCodeAt(0));
 }
 
-export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { refresh: () => void } {
+export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { refresh: () => void; setHome: (locator: string) => void } {
   const tab = byId<HTMLButtonElement>('tab-dec');
   const select = byId<HTMLSelectElement>('decoderSelect');
   const presets = byId('decoderPresets');
@@ -70,6 +72,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   let places = new Map<string, Place>();
   let map: PlaceMap | null = null;
   let mapWanted = false;
+  let home: Point | null = null;
+  let homeLocator = '';
   let following = true; // scroll along with the row that is being drawn
   let rds: Record<string, string | number[] | boolean> = {};
 
@@ -178,6 +182,11 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
       : [...places.values()];
     viewButton.textContent = mapWanted ? 'List' : found.length ? `Map (${found.length})` : 'Map';
     if (mapWanted) map?.show(found);
+    if (home && found.length && running.view === 'log' && state.dataset.kind === 'running') {
+      const from = home;
+      const far = found.reduce((a, b) => (distanceKm(from, b) > distanceKm(from, a) ? b : a));
+      showState(`Farthest: ${far.id}, ${kmText(distanceKm(from, far))}`, 'running');
+    }
   }
 
   async function chooseView(): Promise<void> {
@@ -192,6 +201,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
         // Loaded only now: most visitors never open it.
         const { PlaceMap: Loaded } = await import('./place-map');
         map ??= new Loaded(mapBox);
+        map.setHome(home);
       } catch {
         mapWanted = false;
         showState('The map could not be loaded', 'failed');
@@ -214,6 +224,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
       const where = event.mhz ? `${event.mhz.toFixed(3)}` : event.audio_hz ? `${event.audio_hz} Hz` : '';
       if (where) line.append(element('i', '', where));
       line.append(element('span', '', event.text));
+      if (home && event.place) line.append(element('em', '', kmText(distanceKm(home, event.place))));
       output.append(line);
       while (output.childElementCount > MAX_LOG) output.firstElementChild!.remove();
     });
@@ -376,8 +387,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     socket = own;
     own.onopen = () => { if (socket === own) clear(); };
     own.onmessage = (message) => { if (socket === own) onEvent(JSON.parse(message.data as string)); };
-    own.onclose = () => {
-      if (socket !== own || !running) return;
+    own.onclose = (event) => {
+      if (socket !== own || !running || endedByAdmin(event)) return;
       showState('Connection lost, trying again', 'failed');
       retry = window.setTimeout(connect, 2_000);
     };
@@ -428,6 +439,18 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   byId('decoderClear').addEventListener('click', () => clear());
   viewButton.addEventListener('click', () => { mapWanted = !mapWanted; void chooseView(); });
   window.setInterval(() => { showRows(); showMap(); }, 5_000);
+  const expand = byId<HTMLButtonElement>('decoderExpand');
+  expand.addEventListener('click', () => {
+    expand.setAttribute('aria-pressed', String(panel.classList.toggle('large')));
+  });
   void refresh();
-  return { refresh: () => void refresh() };
+  return {
+    refresh: () => void refresh(),
+    setHome: (locator) => {
+      if (locator === homeLocator) return;
+      homeLocator = locator;
+      home = locatorCentre(locator);
+      map?.setHome(home);
+    },
+  };
 }

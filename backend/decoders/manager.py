@@ -163,6 +163,9 @@ class DecoderManager:
         """This listener hears a decoder instead of the raw signal."""
         return any(s.cid == cid and s.spec.view == "voice" for s in self._subscriptions)
 
+    def used_by(self, cid: str) -> str:
+        return next((s.spec.label for s in self._subscriptions if s.cid == cid), "")
+
     def key_for(self, spec: Spec, tuned_hz: float, mode: str) -> Key:
         if spec.fixed_hz is not None:
             return Key(spec.key, spec.fixed_hz, "")

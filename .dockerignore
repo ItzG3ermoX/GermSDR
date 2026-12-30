@@ -24,3 +24,4 @@ artifacts
 .DS_Store
 # Local secrets (SDR_ADMIN_PASSWORD).
 .env
+data

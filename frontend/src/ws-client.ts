@@ -8,6 +8,13 @@ export const CLIENT_ID =
     ? crypto.randomUUID()
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
+/** Kicked or banned: tell the page and do not try again. */
+export function endedByAdmin(event: CloseEvent): boolean {
+  if (event.code !== 4001 && event.code !== 4003) return false;
+  window.dispatchEvent(new CustomEvent('germsdr-ended', { detail: { code: event.code, text: event.reason } }));
+  return true;
+}
+
 function websocketUrl(path: string): string {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   return `${proto}://${location.host}${path}?cid=${encodeURIComponent(CLIENT_ID)}`;
@@ -51,8 +58,9 @@ export function connectWaterfall(
         console.warn('waterfall frame handler error:', e);
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       onState('closed');
+      if (endedByAdmin(event)) closed = true;
       if (!closed) {
         retry = window.setTimeout(connect, 1200);
       }
@@ -152,7 +160,8 @@ export async function connectAudio(): Promise<AudioClient> {
       const pcm = event.data as ArrayBuffer;
       node.port.postMessage({ pcm }, [pcm]);
     };
-    w.onclose = () => {
+    w.onclose = (event) => {
+      if (endedByAdmin(event)) closed = true;
       if (!closed) {
         reconnectTimer = window.setTimeout(() => {
           reconnectTimer = undefined;

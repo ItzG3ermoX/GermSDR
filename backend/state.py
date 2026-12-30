@@ -77,6 +77,15 @@ def default_bandwidth(mode: str) -> int:
     return p["default"]
 
 
+def fit_passband(mode: str, bandwidth: int, low_cut: int) -> tuple[int, int]:
+    """Bandwidth and low cut within the limits of the mode, in Hz."""
+    preset = BANDWIDTH_PRESETS[mode]
+    if mode not in ("usb", "lsb"):
+        low_cut = 0
+    low_cut = max(0, min(preset["max"] - preset["min"], low_cut))
+    return max(preset["min"], min(preset["max"] - low_cut, bandwidth)), low_cut
+
+
 def hw_rate_for_zoom(perceived_zoom: float) -> int:
     """Pick the widest ladder rate whose required digital zoom stays <= MAX.
 

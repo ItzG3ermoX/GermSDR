@@ -1,3 +1,4 @@
+import { setUpAdminPanel } from './admin-panel';
 import { setUpDecoders } from './decoder';
 import './styles.css';
 import { WaterfallRenderer } from './waterfall';
@@ -31,6 +32,7 @@ interface ApiStatus {
   instance_id?: string;
   admin?: boolean;
   can_move_band?: boolean;
+  locator?: string;
   login_available?: boolean;
   source: string;
   running: boolean;
@@ -247,6 +249,7 @@ interface TuneChanges {
   gain?: string;
   fft_size?: number;
   demod_bw?: number;
+  low_cut?: number;
   squelch?: number;
   ppm?: number;
   rtl_agc?: boolean;
@@ -258,8 +261,13 @@ interface TuneChanges {
 // The server understood the request and refused it; asking again is pointless.
 class RefusedError extends Error {}
 
-function bandwidthHz(): number {
-  return Math.round(Number(ui.bwSlider.value) * 1000);
+// The passband, in Hz. Only USB and LSB have a low cut.
+let bandwidth = 15_000;
+let lowCut = 0;
+let lowCutKnown = false; // the Rust server has none
+
+function passbandChanges(): TuneChanges {
+  return lowCutKnown ? { demod_bw: bandwidth, low_cut: lowCut } : { demod_bw: bandwidth };
 }
 
 // What a restarted server has to be told again. Only the admin may set the
@@ -268,7 +276,7 @@ function settingsToRestore(status: ApiStatus): TuneChanges {
   const { center_freq: center, sample_rate: rate } = status.config;
   const listening: TuneChanges = {
     mode: selectedMode(ui.modeSegments),
-    demod_bw: bandwidthHz(),
+    ...passbandChanges(),
     squelch: Number(ui.squelchSlider.value),
   };
   if (status.can_move_band || Math.abs(tunedFreq - center) <= 0.45 * rate) {
@@ -354,13 +362,9 @@ async function sendTune(changes: TuneChanges): Promise<void> {
     waterfallClient?.setView(zoom, pan);
   }
 
-  // Use the server's authoritative config for readouts and the bandwidth
-  // slider (the backend clamps demod_bw to the mode preset range).
   const cfg = result.config;
   ui.modeReadout.textContent = cfg.mode.toUpperCase();
-  updateBwSliderPresets(cfg.mode);
-  ui.bwSlider.value = String(cfg.demod_bw / 1000);
-  updateBwReadout();
+  adoptPassband(cfg);
   ui.fftReadout.textContent = `${cfg.fft_size} FFT`;
 }
 
@@ -376,18 +380,20 @@ function safeTune(changes: TuneChanges): void {
 
 // For frequencies that change quickly (marker drag, digit wheel): one request at
 // a time and always the newest value, so an older one cannot arrive last.
-let tuneAgain = false;
+let nextQuick: TuneChanges = {};
 let tuningQuickly = false;
-async function tuneQuickly(): Promise<void> {
-  tuneAgain = true;
+async function tuneQuickly(changes: TuneChanges = { freq: tunedFreq }): Promise<void> {
+  nextQuick = { ...nextQuick, ...changes };
   if (tuningQuickly) return;
   tuningQuickly = true;
   try {
-    while (tuneAgain) {
-      tuneAgain = false;
-      await tune({ freq: tunedFreq });
+    while (Object.keys(nextQuick).length) {
+      const now = nextQuick;
+      nextQuick = {};
+      await tune(now);
     }
   } catch (error) {
+    nextQuick = {};
     showNotice(error instanceof Error ? error.message : 'tune failed');
     void refreshStatus();
   } finally {
@@ -405,26 +411,46 @@ const BW_PRESETS: Record<string, { min: number; max: number; step: number; defau
   cw:   { min: 0.05, max: 2, step: 0.05, default: 0.5 },
 };
 
-function updateBwSliderPresets(mode: string): void {
-  const m = (mode || 'wbfm').toLowerCase();
-  const p = BW_PRESETS[m] || BW_PRESETS.am;
-  ui.bwSlider.min = String(p.min);
-  ui.bwSlider.max = String(p.max);
-  ui.bwSlider.step = String(p.step);
-  const cur = Number(ui.bwSlider.value);
-  if (cur < p.min || cur > p.max) {
-    ui.bwSlider.value = String(p.default);
-  }
-  // Wide FM always takes the whole ~200 kHz channel; the slider cuts the sound.
-  ui.bwLabel.textContent = m === 'wbfm' ? 'Audio bandwidth' : 'Bandwidth';
-  ui.bwSlider.title = `Demodulation bandwidth in kHz. ${m.toUpperCase()} range: ${p.min}-${p.max} kHz`;
+const isSsb = (mode: string): boolean => mode === 'usb' || mode === 'lsb';
+const inHz = (khz: number): number => Math.round(khz * 1000);
+
+function bandwidthText(hz: number): string {
+  return hz < 1000 ? `${hz} Hz` : `${Number((hz / 1000).toFixed(2))} kHz`;
 }
 
-function updateBwReadout(): void {
-  const bwKhz = Number(ui.bwSlider.value);
-  const bwHz = Math.round(bwKhz * 1000);
-  ui.bwOutput.textContent = `${bwKhz.toFixed(bwKhz < 1 ? 2 : bwKhz < 10 || bwKhz % 1 ? 1 : 0)} kHz`;
-  ui.bwReadout.textContent = bwHz >= 1000 ? `${(bwHz / 1000).toFixed(bwHz % 1000 ? 1 : 0)} kHz` : `${bwHz} Hz`;
+/** Same limits as on the server. */
+function setPassband(width: number, low: number): void {
+  const mode = selectedMode(ui.modeSegments);
+  const preset = BW_PRESETS[mode] ?? BW_PRESETS.am;
+  const min = inHz(preset.min);
+  const max = inHz(preset.max);
+  lowCut = isSsb(mode) && lowCutKnown ? Math.round(Math.max(0, Math.min(max - min, low))) : 0;
+  bandwidth = Math.round(Math.max(min, Math.min(max - lowCut, width)));
+  showPassband();
+}
+
+function showPassband(): void {
+  const mode = selectedMode(ui.modeSegments);
+  const preset = BW_PRESETS[mode] ?? BW_PRESETS.am;
+  const range = lowCut > 0 ? `${lowCut}–${lowCut + bandwidth} Hz` : bandwidthText(bandwidth);
+  ui.bwReadout.textContent = range;
+  // Wide FM always takes the whole ~200 kHz channel; this cuts the sound.
+  ui.bwLabel.textContent = mode === 'wbfm' ? 'Sound' : 'Width';
+  ui.bwRange.textContent = `${bandwidthText(inHz(preset.min))} to ${bandwidthText(inHz(preset.max))}`;
+  ui.lowCutBox.hidden = !(isSsb(mode) && lowCutKnown);
+  if (document.activeElement !== ui.bwInput) ui.bwInput.value = String(bandwidth / 1000);
+  if (document.activeElement !== ui.lowCutInput) ui.lowCutInput.value = String(lowCut);
+}
+
+/** Take over what the server uses, unless the user is just changing it. */
+function adoptPassband(config: { demod_bw: number; low_cut?: number }): void {
+  if (press?.edge || nextQuick.demod_bw !== undefined) return;
+  lowCutKnown = config.low_cut !== undefined;
+  if (config.demod_bw > 0) {
+    bandwidth = config.demod_bw;
+    lowCut = config.low_cut ?? 0;
+  }
+  showPassband();
 }
 
 // Signal strength display helpers
@@ -452,7 +478,26 @@ function updateSignalMeter(signalDb: number, squelchOpen: boolean): void {
 let serverInstance: string | undefined;
 let restoring = false;
 
+let ended = false;
+function showEnded(code: number, text: string): void {
+  if (ended) return;
+  ended = true;
+  waterfallClient?.close();
+  if (audio) ui.audioButton.click();
+  document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach((dialog) => dialog.close());
+  document.getElementById('endedText')!.textContent = text || 'The admin ended your session';
+  document.getElementById('endedReload')!.hidden = code === 4003;
+  ui.endedDialog.showModal();
+}
+window.addEventListener('germsdr-ended', (event) => {
+  const { code, text } = (event as CustomEvent<{ code: number; text: string }>).detail;
+  showEnded(code, text);
+});
+ui.endedDialog.addEventListener('cancel', (event) => event.preventDefault());
+document.getElementById('endedReload')!.addEventListener('click', () => location.reload());
+
 async function refreshStatus(): Promise<void> {
+  if (ended) return;
   const tunesBefore = tuneCount;
   let response: Response;
   try {
@@ -460,6 +505,11 @@ async function refreshStatus(): Promise<void> {
   } catch {
     // Server unreachable / restarting: poll again on the next interval.
     return;
+  }
+  if (response.status === 403) {
+    // In case a proxy on the way hides why the connection was closed.
+    const refusal = (await response.json().catch(() => ({}))) as { ended?: number; detail?: string };
+    if (refusal.ended) showEnded(refusal.ended, refusal.detail ?? '');
   }
   if (!response.ok) return;
   let status: ApiStatus;
@@ -501,9 +551,6 @@ async function refreshStatus(): Promise<void> {
   // Shows the tuned frequency, not the band centre; keeps a draft being typed.
   showFrequency();
   ui.modeReadout.textContent = status.config.mode.toUpperCase();
-  // Bandwidth readout
-  const bw = status.config.demod_bw || 0;
-  ui.bwReadout.textContent = bw >= 1000 ? `${(bw / 1000).toFixed(bw % 1000 ? 1 : 0)} kHz` : `${bw} Hz`;
   // Sample rate readout
   const sr = status.config.sample_rate || 0;
   ui.srReadout.textContent = sr >= 1_000_000 ? `${(sr / 1_000_000).toFixed(1)} MHz` : sr >= 1_000 ? `${(sr / 1_000).toFixed(0)} kHz` : `${sr} Hz`;
@@ -519,14 +566,7 @@ const { gain } = status.config;
     const chosen = status.device_info?.tuner_gain;
     ui.gainOutput.textContent = !automatic ? gain : chosen === undefined ? 'auto' : `auto · ${chosen}`;
   }
-  // Bandwidth slider
-  if (!isDraggingSlider(ui.bwSlider)) {
-    updateBwSliderPresets(status.config.mode);
-    if (bw > 0) {
-      ui.bwSlider.value = String(bw / 1000);
-    }
-    updateBwReadout();
-  }
+  adoptPassband(status.config);
   // Squelch slider
   const squelchVal = typeof status.config.squelch === 'number' ? status.config.squelch : -160;
   if (!isDraggingSlider(ui.squelchSlider)) {
@@ -553,12 +593,15 @@ const { gain } = status.config;
   ui.wideFilterCheck.checked = !!status.config.wide_filter;
   canMoveBand = !!status.can_move_band;
   showAdminState(!!status.admin, !!status.login_available);
+  decoders?.setHome(status.locator ?? '');
+  adminPanel?.show(!!status.admin && status.locator !== undefined);
 }
 
 // Shared receiver settings. The server enforces this; disabling them only shows
 // a listener what is out of reach.
 let isAdmin = false;
-let decoders: { refresh: () => void } | undefined;
+let decoders: ReturnType<typeof setUpDecoders> | undefined;
+let adminPanel: ReturnType<typeof setUpAdminPanel> | undefined;
 let canMoveBand = false;
 function showAdminState(admin: boolean, loginAvailable: boolean): void {
   if (admin !== isAdmin) decoders?.refresh(); // some decoders are for the admin only
@@ -680,21 +723,16 @@ function freqToCanvasX(hz: number): number {
 }
 
 // Demod passband edges (Hz) relative to the tuned carrier, per mode. Uses
-// the actual bandwidth slider value when available, with sensible defaults.
+// the bandwidth in use.
 function modeBand(mode: string): { lo: number; hi: number } {
-  const bwHz = Math.round((Number(ui.bwSlider.value) || 0) * 1000);
+  const bwHz = bandwidth;
   switch (mode) {
     case 'wbfm': return { lo: -100_000, hi: 100_000 }; // one FM channel
     case 'nfm': return { lo: -bwHz / 2, hi: bwHz / 2 }; // channel width
     case 'am': return { lo: -bwHz, hi: bwHz };
-    case 'usb': return { lo: 0, hi: bwHz || 3_000 };
-    case 'lsb': return { lo: -(bwHz || 3_000), hi: 0 };
-    case 'cw': {
-      // CW is received as USB with the carrier shifted to a ~700 Hz BFO tone;
-      // the passband runs from the carrier up past the pitch.
-      const cwBw = Math.max(50, Math.min(bwHz || 500, 2000));
-      return { lo: 0, hi: 700 + cwBw / 2 };
-    }
+    case 'usb': return { lo: lowCut, hi: lowCut + bwHz };
+    case 'lsb': return { lo: -lowCut - bwHz, hi: -lowCut };
+    case 'cw': return { lo: -bwHz / 2, hi: bwHz / 2 }; // heard as a 700 Hz tone
     default: return { lo: -5_000, hi: 5_000 };
   }
 }
@@ -795,10 +833,7 @@ function drawFreqStrip(): void {
 
   drawPassband(ctx, width, height, 8 * ratio);
   // The marker that can be dragged: the passband as a tab hanging on the ruler.
-  const band = modeBand(selectedMode(ui.modeSegments));
-  const middle = freqToCanvasX(tunedFreq) * width;
-  const lo = Math.min(middle - 5 * ratio, freqToCanvasX(tunedFreq + band.lo) * width);
-  const hi = Math.max(middle + 5 * ratio, freqToCanvasX(tunedFreq + band.hi) * width);
+  const [lo, hi] = markerEnds().map((x) => x * ratio);
   ctx.strokeStyle = '#ffd65a';
   ctx.lineWidth = 2 * ratio;
   ctx.beginPath();
@@ -807,6 +842,11 @@ function drawFreqStrip(): void {
   ctx.lineTo(hi, ratio);
   ctx.lineTo(hi + 4 * ratio, 10 * ratio);
   ctx.stroke();
+  const grip = press?.edge ?? hoveredEdge;
+  if (grip) {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect((grip === 'lo' ? lo : hi) - 2 * ratio, 0, 4 * ratio, height);
+  }
 }
 
 // Shade what we are listening to and mark its frequency. It may sit anywhere in
@@ -1009,12 +1049,14 @@ ui.freqReadout.addEventListener('click', () => {
 //  - click or tap: listen to that frequency, the picture stays;
 //  - drag: move the picture and its frequencies. Past the edge of the received
 //    band the admin's receiver moves along when the button is released;
-//  - drag the yellow marker on the ruler: tune.
+//  - drag the yellow marker on the ruler: tune; its ends: change the bandwidth.
 // Two fingers pinch (WaterfallRenderer).
 const FREQ_STEP_WHILE_DRAGGING_MS = 120;
 const scopes = [ui.canvas, ui.spectrum, ui.bandPlan, ui.labelStrip, ui.freqStrip];
+type Edge = 'lo' | 'hi';
+let hoveredEdge: Edge | null = null;
 const activePointers = new Set<number>();
-let press: { id: number; x: number; y: number; center: number; marker: number | null; label?: StationLabel } | undefined;
+let press: { id: number; x: number; y: number; center: number; marker: number | null; edge: Edge | null; label?: StationLabel } | undefined;
 let dragging = false;
 let dragSendTimer: number | undefined;
 
@@ -1026,6 +1068,57 @@ function onMarker(event: PointerEvent): boolean {
   const x = event.offsetX;
   return x > freqToCanvasX(tunedFreq + band.lo) * width - slack
     && x < freqToCanvasX(tunedFreq + band.hi) * width + slack;
+}
+
+/** Both ends of the marker on the ruler, in CSS pixels. */
+function markerEnds(): [number, number] {
+  const width = ui.freqStrip.clientWidth;
+  const band = modeBand(selectedMode(ui.modeSegments));
+  const lo = freqToCanvasX(tunedFreq + band.lo) * width;
+  const hi = freqToCanvasX(tunedFreq + band.hi) * width;
+  const missing = Math.max(0, 10 - (hi - lo)) / 2; // still visible when zoomed out
+  return [lo - missing, hi + missing];
+}
+
+function edgeAt(event: PointerEvent): Edge | null {
+  const mode = selectedMode(ui.modeSegments);
+  if (event.target !== ui.freqStrip || mode === 'wbfm') return null;
+  const [lo, hi] = markerEnds();
+  const outside = event.pointerType === 'mouse' ? 8 : 20;
+  // Leave the middle of a narrow marker for tuning.
+  const inside = Math.min(outside, (hi - lo) / 4);
+  const x = event.offsetX;
+  let edge: Edge | null = null;
+  if (x > lo - outside && x < lo + inside) edge = 'lo';
+  else if (x > hi - inside && x < hi + outside) edge = 'hi';
+  // Without a low cut the end at the carrier stays where it is.
+  if (!lowCutKnown && ((mode === 'usb' && edge === 'lo') || (mode === 'lsb' && edge === 'hi'))) return null;
+  return edge;
+}
+
+/** Move one end of the passband to ``hz`` from the tuned frequency. */
+function dragEdge(edge: Edge, hz: number): void {
+  const mode = selectedMode(ui.modeSegments);
+  if (!isSsb(mode)) {
+    const step = mode === 'cw' ? 10 : 100;
+    const half = Math.max(0, edge === 'hi' ? hz : -hz);
+    setPassband(Math.round((mode === 'am' ? half : 2 * half) / step) * step, 0);
+  } else {
+    const distance = Math.round(Math.max(0, mode === 'usb' ? hz : -hz) / 10) * 10;
+    const high = lowCut + bandwidth;
+    const narrowest = inHz(BW_PRESETS[mode].min);
+    if ((edge === 'hi') === (mode === 'usb')) setPassband(distance - lowCut, lowCut);
+    else {
+      const low = Math.min(distance, high - narrowest);
+      setPassband(high - low, low);
+    }
+  }
+  const [lo, hi] = markerEnds();
+  ui.wfCursorFreq.textContent = lowCut > 0 ? `${lowCut}–${lowCut + bandwidth} Hz` : bandwidthText(bandwidth);
+  const room = ui.canvas.clientWidth;
+  ui.wfCursorFreq.style.left = `${Math.min(Math.max(edge === 'lo' ? lo : hi, 78), Math.max(78, room - 78))}px`;
+  ui.wfCursorFreq.style.top = '6px';
+  ui.wfCursorFreq.hidden = false;
 }
 
 function setScopeCursor(cursor: string): void {
@@ -1067,6 +1160,7 @@ function onScopePress(event: PointerEvent): void {
     y: event.clientY,
     center: view.center,
     marker: onMarker(event) ? tunedFreq : null,
+    edge: edgeAt(event),
     label: labels.labelOf(event.target),
   };
 }
@@ -1077,11 +1171,22 @@ window.addEventListener('pointermove', (event) => {
   if (!dragging) {
     if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= 5) return;
     dragging = true;
-    setScopeCursor(press.marker === null ? 'grabbing' : 'ew-resize');
+    setScopeCursor(press.edge ? 'col-resize' : press.marker === null ? 'grabbing' : 'ew-resize');
     hideCursorOverlay();
   }
   const width = Math.max(1, ui.canvas.clientWidth);
   const moved = ((event.clientX - press.x) / width) * view.rate;
+
+  if (press.edge) {
+    const rect = ui.canvas.getBoundingClientRect();
+    tuneCount += 1;
+    dragEdge(press.edge, canvasXToFreq((event.clientX - rect.left) / width) - tunedFreq);
+    dragSendTimer ??= window.setTimeout(() => {
+      dragSendTimer = undefined;
+      void tuneQuickly(passbandChanges());
+    }, FREQ_STEP_WHILE_DRAGGING_MS);
+    return;
+  }
 
   if (press.marker !== null) {
     const edge = 0.45 * lastHardwareRate;
@@ -1112,12 +1217,17 @@ window.addEventListener('pointermove', (event) => {
 window.addEventListener('pointerup', (event) => {
   activePointers.delete(event.pointerId);
   if (!press || event.pointerId !== press.id) return;
-  const { marker, label } = press;
+  const { marker, edge, label } = press;
   const wasDrag = dragging;
   endPress();
   if (!wasDrag && label) {
     tuneToStation(label);
     return;
+  }
+  if (edge) {
+    hideCursorOverlay();
+    if (wasDrag) void tuneQuickly(passbandChanges());
+    return; // a click on an end does nothing: it would tune by accident
   }
   if (!wasDrag) {
     const rect = ui.canvas.getBoundingClientRect();
@@ -1144,8 +1254,11 @@ ui.spectrum.addEventListener('wheel', (event) => {
   r.setZoom(r.zoom * (event.deltaY < 0 ? 1.25 : 0.8), anchorX);
 }, { passive: false });
 ui.freqStrip.addEventListener('pointermove', (event) => {
-  if (!press) ui.freqStrip.style.cursor = onMarker(event) ? 'ew-resize' : '';
+  if (press || event.pointerType === 'touch') return;
+  hoveredEdge = edgeAt(event);
+  ui.freqStrip.style.cursor = hoveredEdge ? 'col-resize' : onMarker(event) ? 'ew-resize' : '';
 });
+ui.freqStrip.addEventListener('pointerleave', () => { hoveredEdge = null; });
 
 // Hover frequency/dB readout: a thin crosshair and tooltip aligned with the
 // waterfall, band plan and ruler. Uses the same coordinate mapping as clicks,
@@ -1197,33 +1310,25 @@ ui.modeSegments.addEventListener('click', (event) => {
   const newMode = button.dataset.mode ?? 'wbfm';
   const oldMode = selectedMode(ui.modeSegments);
   if (newMode === oldMode) return;
-  const oldBw = Number(ui.bwSlider.value);
-  // Apply the new mode's default bandwidth BEFORE tuning. Otherwise tune()
-  // would send the previous mode's slider value, which the backend clamps to
-  // the new mode's max (e.g. 15 kHz WBFM -> 8 kHz USB) instead of using the
-  // mode default, leaving the slider and DSP disagreeing.
-  const preset = BW_PRESETS[newMode] ?? BW_PRESETS.am;
-  setMode(ui.modeSegments, newMode);
-  updateBwSliderPresets(newMode);
-  ui.bwSlider.value = String(preset.default);
-  updateBwReadout();
-  void tune({ mode: newMode, demod_bw: bandwidthHz() }).catch((error: unknown) => {
-    // Revert the button highlight and bandwidth slider so the UI doesn't lie
-    // about what the server is actually using.
+  const oldPassband = [bandwidth, lowCut] as const;
+  useMode(newMode);
+  void tune({ mode: newMode, ...passbandChanges() }).catch((error: unknown) => {
+    // Show again what the server is really using.
     setMode(ui.modeSegments, oldMode);
-    updateBwSliderPresets(oldMode);
-    ui.bwSlider.value = String(oldBw);
-    updateBwReadout();
+    setPassband(...oldPassband);
     showNotice(error instanceof Error ? error.message : 'tune failed');
   });
 });
 
-function tuneTo(freq: number, mode: string): void {
+/** Every mode starts with its usual bandwidth. */
+function useMode(mode: string): void {
   setMode(ui.modeSegments, mode);
-  updateBwSliderPresets(mode);
-  ui.bwSlider.value = String((BW_PRESETS[mode] ?? BW_PRESETS.am).default);
-  updateBwReadout();
-  safeTune({ freq, mode, demod_bw: bandwidthHz() });
+  setPassband(inHz((BW_PRESETS[mode] ?? BW_PRESETS.am).default), 0);
+}
+
+function tuneTo(freq: number, mode: string): void {
+  useMode(mode);
+  safeTune({ freq, mode, ...passbandChanges() });
 }
 function tuneToStation(label: StationLabel): void {
   tuneTo(label.tune ?? label.freq, label.mode);
@@ -1336,6 +1441,7 @@ ui.spectrumButton.addEventListener('click', () => {
 });
 
 decoders = setUpDecoders(tuneTo);
+adminPanel = setUpAdminPanel(postJson, () => void refreshStatus());
 
 const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
 function showTab(id: string): void {
@@ -1387,9 +1493,44 @@ function showPaletteBar(): void {
 ui.gainSlider.addEventListener('input', updateRangeOutputs);
 ui.gainSlider.addEventListener('change', () => safeTune({ gain: gainValue(ui.gainSlider) }));
 
-// Bandwidth slider
-ui.bwSlider.addEventListener('input', updateBwReadout);
-ui.bwSlider.addEventListener('change', () => safeTune({ demod_bw: bandwidthHz() }));
+// Bandwidth boxes: Enter or leaving the box applies, arrows go in steps.
+for (const input of [ui.bwInput, ui.lowCutInput]) {
+  const isLow = input === ui.lowCutInput;
+  const apply = (hz: number): void => {
+    if (Number.isFinite(hz) && hz !== (isLow ? lowCut : bandwidth)) {
+      // Moving the low cut leaves the upper end where it is.
+      const high = lowCut + bandwidth;
+      const low = Math.min(hz, high - inHz(BW_PRESETS[selectedMode(ui.modeSegments)].min));
+      if (isLow) setPassband(high - low, low);
+      else setPassband(hz, lowCut);
+      safeTune(passbandChanges());
+    }
+    input.value = String(isLow ? lowCut : bandwidth / 1000); // the number really used
+  };
+  const typed = (): number => {
+    const number = parseFrequency(input.value, 'kHz');
+    return isLow ? number / 1000 : number;
+  };
+  input.addEventListener('focus', () => input.select());
+  input.addEventListener('change', () => apply(typed()));
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      apply(typed());
+      input.select();
+    } else if (event.key === 'Escape') {
+      input.value = String(isLow ? lowCut : bandwidth / 1000);
+      input.blur();
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      const step = isLow ? 50 : inHz(BW_PRESETS[selectedMode(ui.modeSegments)].step);
+      apply(Math.max(0, (isLow ? lowCut : bandwidth) + (event.key === 'ArrowUp' ? step : -step)));
+    }
+  });
+}
+ui.bwReset.addEventListener('click', () => {
+  setPassband(inHz(BW_PRESETS[selectedMode(ui.modeSegments)].default), 0);
+  safeTune(passbandChanges());
+});
 
 // Squelch slider
 ui.squelchSlider.addEventListener('input', () => {

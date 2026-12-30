@@ -138,6 +138,23 @@ default and is not replaced; the Docker image builds both the native DSP
 library and the Rust server binary (override the container command with
 `/app/germsdr-server` to run the Rust server).
 
+## Visitors, kick and ban
+
+The admin has a gear button at the top right. It lists who is connected, for how
+long, where they are tuned and what they decode.
+
+- **Kick** ends that page. The person can open it again.
+- **Ban** keeps an address out for an hour, a day, a week or for good. An IPv6 ban
+  covers the whole /64 network. Everybody behind the same router or mobile
+  provider address is banned together. You cannot ban your own address.
+- **Receiver on the map:** a locator square such as JO70 gives distances on the map
+  and in the FT8 list. Every visitor can see it. Empty hides it.
+
+Bans and the locator are kept in `SDR_DATA_DIR` (Docker: the volume `germsdr-data`).
+Behind Cloudflare or nginx the visitor's address comes from the proxy's header,
+which is believed only if the proxy has a private address. The Rust server has none
+of this.
+
 ## Decoders
 
 The **Decode** tab reads digital signals out of the received band. Pick a

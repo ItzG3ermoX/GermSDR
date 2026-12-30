@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -19,12 +20,13 @@ from .config import Settings
 from .decoders import SPECS, TooManyDecoders
 from .pipeline import SdrPipeline
 from .state import (
-    BANDWIDTH_PRESETS,
     VALID_MODES,
     RadioState,
     default_bandwidth,
+    fit_passband,
     validate_squelch,
 )
+from .visitors import LOCATOR, VisitorGate, Visitors, ban_key, visitor_address
 
 
 LOGGER = logging.getLogger(__name__)
@@ -39,6 +41,24 @@ class LoginRequest(BaseModel):
     password: str = Field(max_length=1_000)
 
 
+class KickRequest(BaseModel):
+    cid: str = Field(max_length=100)
+
+
+class BanRequest(BaseModel):
+    address: str = Field(max_length=60)
+    hours: float | None = Field(default=None, gt=0, le=87_600, description="None = for good")
+    note: str = Field(default="", max_length=100)
+
+
+class UnbanRequest(BaseModel):
+    address: str = Field(max_length=60)
+
+
+class PlaceRequest(BaseModel):
+    locator: str = Field(max_length=6, description="Such as JO70 or JO70FC; empty = not shown")
+
+
 class TuneRequest(BaseModel):
     freq: int | None = Field(
         default=None,
@@ -51,6 +71,7 @@ class TuneRequest(BaseModel):
     ppm: float | None = Field(default=None, description="Frequency correction in PPM")
     fft_size: int | None = Field(default=None, description="Requested waterfall FFT size")
     demod_bw: int | None = Field(default=None, ge=50, le=250_000, description="Demodulation bandwidth in Hz")
+    low_cut: int | None = Field(default=None, ge=0, le=8_000, description="USB/LSB: passband begins here, Hz")
     squelch: float | None = Field(default=None, description="Squelch threshold in dBFS (-160 = off)")
     rtl_agc: bool | None = Field(default=None, description="RTL-SDR hardware AGC")
     bias_tee: bool | None = Field(default=None, description="Bias-T enable")
@@ -62,6 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     pipeline = SdrPipeline(settings)
     auth = AdminAuth(settings.admin_password)
+    visitors = Visitors(settings.data_dir)
     if not auth.login_available:
         LOGGER.warning(
             "SDR_ADMIN_PASSWORD is not set: only a browser on this computer "
@@ -78,6 +100,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="GermSDR WebSDR", version="1.0.0", lifespan=lifespan)
     app.state.pipeline = pipeline
+    app.state.visitors = visitors
+    app.add_middleware(VisitorGate, visitors=visitors, auth=auth)
 
     @app.get("/api/health")
     async def health() -> dict[str, object]:
@@ -92,6 +116,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "admin": auth.is_admin(request),
             "can_move_band": settings.public_tuning or auth.is_admin(request),
             "login_available": auth.login_available,
+            "locator": visitors.store.locator,
         }
 
     def _new_center(freq: int, cid: str | None, may_move: bool) -> int | None:
@@ -135,11 +160,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 bandwidth = req.demod_bw
             elif mode != session.mode:
                 bandwidth = default_bandwidth(mode)
-            preset = BANDWIDTH_PRESETS[mode]
+            low_cut = req.low_cut
+            if low_cut is None:
+                low_cut = session.low_cut if mode == session.mode else 0
             squelch = session.squelch if req.squelch is None else validate_squelch(req.squelch)
             config = pipeline.state.update(center_freq=center, **hardware)
             session.mode = mode
-            session.demod_bw = max(preset["min"], min(preset["max"], bandwidth))
+            session.demod_bw, session.low_cut = fit_passband(mode, bandwidth, low_cut)
             session.squelch = squelch
 
         if center is not None:
@@ -162,7 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {
             "ok": True,
-            "config": config.as_dict(),
+            "config": {**config.as_dict(), "low_cut": 0 if cid is None else session.low_cut},
             "tuned_freq": float(config.center_freq) + offset,
             "tune_offset": offset,
             "recentered": center is not None,
@@ -181,7 +208,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "Set SDR_ADMIN_PASSWORD on the server to enable the admin login")
         peer = request.client.host if request.client else ""
         try:
-            token = auth.login(peer, req.password)
+            token = auth.login(visitor_address(request), req.password, proxy=peer)
         except TooManyAttempts:
             raise HTTPException(429, "Too many attempts, try again in a minute") from None
         if token is None:
@@ -196,6 +223,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def logout(response: Response) -> dict[str, bool]:
         response.delete_cookie(COOKIE_NAME, path="/")
         return {"admin": False}
+
+    def _require_admin(request: Request) -> None:
+        if not auth.is_admin(request):
+            raise HTTPException(403, "Only the admin can do this")
+
+    @app.get("/api/admin/visitors")
+    async def list_visitors(request: Request) -> dict[str, object]:
+        _require_admin(request)
+        now = time.time()
+        return {
+            "visitors": [
+                {
+                    "cid": visit.cid, "address": visit.address, "country": visit.country,
+                    "browser": visit.browser, "admin": visit.admin,
+                    "seconds": round(now - visit.since), **pipeline.activity_of(visit.cid),
+                }
+                for visit in visitors.present()
+            ],
+            "bans": visitors.bans(),
+            "address": visitor_address(request),
+            "locator": visitors.store.locator,
+        }
+
+    @app.post("/api/admin/kick")
+    async def kick(req: KickRequest, request: Request) -> dict[str, bool]:
+        _require_admin(request)
+        if not await visitors.kick(req.cid):
+            raise HTTPException(404, "This visitor has already left")
+        return {"ok": True}
+
+    @app.post("/api/admin/ban")
+    async def ban(req: BanRequest, request: Request) -> dict[str, object]:
+        _require_admin(request)
+        try:
+            key = ban_key(req.address)
+        except ValueError:
+            raise HTTPException(400, "That is not an IP address") from None
+        with contextlib.suppress(ValueError):
+            if key == ban_key(visitor_address(request)):
+                raise HTTPException(400, "That is your own address: you would lock yourself out")
+        key, saved = await visitors.ban(req.address, req.hours, req.note.strip())
+        return {"address": key, "saved": saved}
+
+    @app.post("/api/admin/unban")
+    async def unban(req: UnbanRequest, request: Request) -> dict[str, bool]:
+        _require_admin(request)
+        if not visitors.unban(req.address):
+            raise HTTPException(404, "This address is not banned")
+        return {"ok": True}
+
+    @app.post("/api/admin/place")
+    async def set_place(req: PlaceRequest, request: Request) -> dict[str, object]:
+        _require_admin(request)
+        locator = req.locator.strip().upper()
+        if locator and not LOCATOR.fullmatch(locator):
+            raise HTTPException(400, "A locator looks like JO70 or JO70FC")
+        visitors.store.locator = locator
+        return {"locator": locator, "saved": visitors.store.save()}
 
     @app.websocket("/ws/waterfall")
     async def ws_waterfall(ws: WebSocket) -> None:

@@ -51,6 +51,8 @@ class Settings:
     # Let every listener move the received band. There is one receiver, so it
     # moves for all of them. Gain, PPM, Bias-T etc. stay with the admin.
     public_tuning: bool = False
+    # Bans and the receiver's place on the map are kept here.
+    data_dir: Path = Path(__file__).resolve().parents[1] / "data"
     # Decoders running at once, for all listeners together. 0 turns them off.
     max_decoders: int = 6
     admin_password: str = field(default="", repr=False)
@@ -108,6 +110,7 @@ class Settings:
             source=(os.getenv("SDR_SOURCE") or cls.source).lower(),
             wide_filter=os.getenv("SDR_WIDE_FILTER", "").lower() in {"1", "true", "yes", "on"},
             public_tuning=os.getenv("SDR_PUBLIC_TUNING", "").lower() in {"1", "true", "yes", "on"},
+            data_dir=Path(os.getenv("SDR_DATA_DIR") or cls.data_dir),
             max_decoders=_env_int("SDR_MAX_DECODERS", cls.max_decoders),
             admin_password=os.getenv("SDR_ADMIN_PASSWORD", ""),
             host=os.getenv("SDR_HOST", cls.host),

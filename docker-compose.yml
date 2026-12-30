@@ -11,6 +11,8 @@ services:
     # is found. 189 is the kernel's number for USB devices.
     volumes:
       - /dev/bus/usb:/dev/bus/usb
+      # Bans and the receiver's place on the map
+      - germsdr-data:/data
     device_cgroup_rules:
       - "c 189:* rwm"
     environment:
@@ -25,5 +27,9 @@ services:
       SDR_RSP_FLAVOUR: "${SDR_RSP_FLAVOUR:-default}"
       SDR_PUBLIC_TUNING: "${SDR_PUBLIC_TUNING:-0}"
       SDR_MAX_DECODERS: "${SDR_MAX_DECODERS:-6}"
+      SDR_DATA_DIR: /data
       SDR_ADMIN_PASSWORD: "${SDR_ADMIN_PASSWORD:-}"
     restart: unless-stopped
+
+volumes:
+  germsdr-data:

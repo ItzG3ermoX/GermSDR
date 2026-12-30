@@ -98,6 +98,7 @@ class ClientSession:
     mode: str
     demod_bw: int
     squelch: float
+    low_cut: int = 0  # USB and LSB: where the passband begins, Hz from the carrier
     demod_state: DemodState = field(default_factory=DemodState)
     signal_strength_db: float = -160.0
     squelch_open: bool = True
@@ -239,6 +240,17 @@ class SdrPipeline:
             session.offset_hz = max(-edge, min(edge, session.offset_hz - moved))
             session.view.set_pan(session.view.pan - moved / config.sample_rate)
 
+    def activity_of(self, cid: str) -> dict[str, object]:
+        """What a connected browser is doing, for the admin's list."""
+        hub = self.client_audio_hubs.get(cid)
+        if cid not in self.sessions:
+            return {"hz": None, "mode": "", "listening": False, "decoder": self.decoders.used_by(cid)}
+        hz, mode = self.tuning_of(cid)
+        return {
+            "hz": round(hz), "mode": mode, "listening": hub is not None and hub.client_count > 0,
+            "decoder": self.decoders.used_by(cid),
+        }
+
     def _play_decoded(self, cid: str, pcm: bytes) -> None:
         hub = self.client_audio_hubs.get(cid)
         if hub is not None:
@@ -377,7 +389,7 @@ class SdrPipeline:
             "shared_tuner": True,
             "total_clients": self.unique_client_count,
             "bandwidth_presets": BANDWIDTH_PRESETS,
-            "config": display_config.as_dict(),
+            "config": {**display_config.as_dict(), "low_cut": 0 if cid is None else session.low_cut},
             "tuned_freq": tuned_freq,
             "tune_offset": tune_offset,
             "signal_strength_db": signal_db,
@@ -561,6 +573,7 @@ class SdrPipeline:
                 bandwidth_hz=session.demod_bw,
                 squelch_threshold=session.squelch,
                 state=session.demod_state,
+                low_cut_hz=session.low_cut,
             )
         except Exception:
             # Only this listener is affected; start it afresh.

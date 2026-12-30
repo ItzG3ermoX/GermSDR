@@ -1019,11 +1019,11 @@ SSB_IF_RATE = 48_000
 SSB_FILTER_TAPS = 1023
 
 
-def _ssb_passband(mode: str, bandwidth_hz: int) -> tuple[float, float]:
-    """(centre, half-width) in Hz of the audio passband. Mirrored in Rust."""
+def _ssb_passband(mode: str, bandwidth_hz: int, low_cut_hz: int = 0) -> tuple[float, float]:
+    """(centre, half-width) in Hz of the audio passband."""
     if mode == "cw":
         return CW_PITCH_HZ, bandwidth_hz / 2.0
-    return bandwidth_hz / 2.0, bandwidth_hz / 2.0
+    return low_cut_hz + bandwidth_hz / 2.0, bandwidth_hz / 2.0
 
 
 def demodulate_ssb(
@@ -1033,6 +1033,7 @@ def demodulate_ssb(
     audio_rate: int = DEFAULT_AUDIO_RATE,
     sideband: str = "usb",
     bandwidth_hz: int = 3_000,
+    low_cut_hz: int = 0,
     state: DemodState = _default_state,
 ) -> np.ndarray:
     # Channelize to a low IF first so the sideband filter operates at a rate
@@ -1043,7 +1044,7 @@ def demodulate_ssb(
     # A real-tap lowpass passes +f and -f alike, so filtering at DC and taking
     # the real part received BOTH sidebands. Shift the wanted passband's centre
     # to DC, filter it there (one-sided selection), then shift it back.
-    centre_hz, half_hz = _ssb_passband(sideband.lower(), bandwidth_hz)
+    centre_hz, half_hz = _ssb_passband(sideband.lower(), bandwidth_hz, low_cut_hz)
     w = 2.0 * np.pi * centre_hz / if_rate
     osc = np.exp(1j * (state._ssb_phase + w * np.arange(samples.size, dtype=np.float64)))
     state._ssb_phase = float((state._ssb_phase + w * samples.size) % (2.0 * np.pi))
@@ -1241,9 +1242,14 @@ def _channelizer_spec(sample_rate: int, target_if: int) -> tuple[int, int, list[
     return int(sample_rate // decim), _decim_stages(decim)
 
 
-def _build_native_chain(mode: str, sample_rate: int, audio_rate: int, bw: int):
+def _build_native_chain(mode: str, sample_rate: int, audio_rate: int, bw: int, low_cut: int = 0):
     """Construct a Rust DemodChain with scipy-designed FIR taps."""
-    chain = _native.NativeDemodChain(mode, sample_rate, audio_rate, bw)
+    if mode in ("usb", "lsb"):
+        # For these the library uses the bandwidth only to place the passband:
+        # its centre is half of it. The width comes from the filter below.
+        chain = _native.NativeDemodChain(mode, sample_rate, audio_rate, bw + 2 * low_cut)
+    else:
+        chain = _native.NativeDemodChain(mode, sample_rate, audio_rate, bw)
 
     if mode == "wbfm":
         if_rate, stages = _channelizer_spec(sample_rate, WBFM_IF_RATE)
@@ -1306,6 +1312,7 @@ def _demodulate_native(
     audio_rate: int,
     freq_offset_hz: float,
     bw: int,
+    low_cut: int,
     squelch_threshold: float,
     state: DemodState,
 ) -> np.ndarray:
@@ -1314,7 +1321,7 @@ def _demodulate_native(
         _reset_audio_dsp_state(state)
         state._last_demod_rate = sample_rate
 
-    key = (mode, sample_rate, audio_rate, bw)
+    key = (mode, sample_rate, audio_rate, bw, low_cut)
     chain = state._native_chain
     if chain is None or state._native_chain_key != key:
         if chain is not None:
@@ -1323,7 +1330,7 @@ def _demodulate_native(
             except Exception:
                 pass
             chain = None
-        chain = _build_native_chain(mode, sample_rate, audio_rate, bw)
+        chain = _build_native_chain(mode, sample_rate, audio_rate, bw, low_cut)
         state._native_chain = chain
         state._native_chain_key = key
         # Rate change -> long mute ramp (startup/filter transient); mode or
@@ -1357,8 +1364,10 @@ def demodulate(
     bandwidth_hz: int | None = None,
     squelch_threshold: float = -200.0,
     state: DemodState = _default_state,
+    low_cut_hz: int = 0,
 ) -> np.ndarray:
     mode = mode.lower()
+    low_cut = int(low_cut_hz) if mode in ("usb", "lsb") else 0
     if mode not in _DEFAULT_BW:
         raise ValueError(f"unsupported demodulation mode: {mode}")
 
@@ -1373,6 +1382,7 @@ def demodulate(
             audio_rate=int(audio_rate),
             freq_offset_hz=float(freq_offset_hz),
             bw=bw,
+            low_cut=low_cut,
             squelch_threshold=float(squelch_threshold),
             state=state,
         )
@@ -1446,6 +1456,7 @@ def demodulate(
             audio_rate=audio_rate,
             sideband=mode,
             bandwidth_hz=bw,
+            low_cut_hz=low_cut,
             state=state,
         )
     else:
