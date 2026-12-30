@@ -1,4 +1,5 @@
 import { CLIENT_ID } from './ws-client';
+import type { Place, PlaceMap } from './place-map';
 
 // Decoded text comes from the air: anybody can send anything. It is only ever
 // put on the page as text, never as HTML.
@@ -7,6 +8,7 @@ interface Preset { label: string; hz: number; mode: string }
 interface DecoderInfo {
   key: string; label: string; group: string; help: string; available: boolean; allowed: boolean;
   install?: string;
+  map?: boolean;
   view: 'voice' | 'text' | 'log' | 'rds' | 'table' | 'image';
   presets: Preset[];
 }
@@ -16,6 +18,8 @@ const MAX_LOG = 400;
 const MAX_TEXT = 20_000;
 // Rows disappear when nothing was heard for this many seconds.
 const ROW_LIFE: Record<string, number> = { adsb: 120, ais: 900 };
+// The same for places on the map. Radio amateurs do not move, but fall silent.
+const PLACE_LIFE = 3_600;
 const COLUMNS: Record<string, [string, string, string?][]> = {
   adsb: [['flight', 'Flight'], ['id', 'Address'], ['altitude', 'Height', 'ft'], ['speed', 'Speed', 'kt'],
     ['course', 'Course', '°'], ['climb', 'Climb', 'ft/min'], ['place', 'Position']],
@@ -52,6 +56,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   const title = byId('decoderTitle');
   const state = byId('decoderState');
   const output = byId('decoderOutput');
+  const viewButton = byId<HTMLButtonElement>('decoderView');
+  const mapBox = byId('decoderMap');
 
   let decoders: DecoderInfo[] = [];
   let running: DecoderInfo | null = null;
@@ -61,6 +67,9 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   let table: HTMLTableSectionElement | null = null;
   let canvas: HTMLCanvasElement | null = null;
   let picture = { id: 0, colours: 3, growing: false };
+  let places = new Map<string, Place>();
+  let map: PlaceMap | null = null;
+  let mapWanted = false;
   let following = true; // scroll along with the row that is being drawn
   let rds: Record<string, string | number[] | boolean> = {};
 
@@ -130,6 +139,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     output.replaceChildren();
     output.className = `dec-output ${running?.view ?? ''}`;
     rows = new Map();
+    places = new Map();
+    map?.clear();
     table = null;
     canvas = null;
     rds = {};
@@ -148,7 +159,55 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     if (atEnd) output.scrollTop = output.scrollHeight;
   }
 
-  function addMessage(event: { time: number; text: string; mhz?: number; audio_hz?: number; snr?: number; slot?: number }): void {
+  // --- map -------------------------------------------------------------------
+
+  function showMap(): void {
+    if (!running?.map) return;
+    const now = Date.now() / 1000;
+    for (const [id, place] of places) if (now - place.seen > PLACE_LIFE) places.delete(id);
+    const found = running.view === 'table'
+      ? [...rows.values()].filter((row) => row.lat !== undefined && row.lon !== undefined).map((row): Place => ({
+        id: String(row.flight ?? row.name ?? row.id),
+        lat: Number(row.lat),
+        lon: Number(row.lon),
+        course: row.course === undefined ? undefined : Number(row.course),
+        seen: Number(row.seen),
+        detail: COLUMNS[running!.key].filter(([name]) => !['flight', 'name', 'place'].includes(name) && row[name] !== undefined)
+          .map(([name, label, unit]) => `${label} ${row[name]}${unit === '°' ? '°' : unit ? ` ${unit}` : ''}`).join(', '),
+      }))
+      : [...places.values()];
+    viewButton.textContent = mapWanted ? 'List' : found.length ? `Map (${found.length})` : 'Map';
+    if (mapWanted) map?.show(found);
+  }
+
+  async function chooseView(): Promise<void> {
+    const visible = mapWanted && !!running?.map;
+    viewButton.hidden = !running?.map;
+    viewButton.setAttribute('aria-pressed', String(visible));
+    output.hidden = visible;
+    mapBox.hidden = !visible;
+    panel.classList.toggle('with-map', visible);
+    if (visible && !map) {
+      try {
+        // Loaded only now: most visitors never open it.
+        const { PlaceMap: Loaded } = await import('./place-map');
+        map ??= new Loaded(mapBox);
+      } catch {
+        mapWanted = false;
+        showState('The map could not be loaded', 'failed');
+        return chooseView();
+      }
+    }
+    if (!visible) output.scrollTop = running?.view === 'table' ? 0 : output.scrollHeight;
+    showMap();
+  }
+
+  function addMessage(event: { place?: Place; time: number; text: string; mhz?: number; audio_hz?: number; snr?: number; slot?: number }): void {
+    if (event.place) {
+      places.delete(event.place.id);
+      places.set(event.place.id, { ...event.place, seen: event.slot ?? event.time });
+      later();
+    }
     keepAtEnd(() => {
       const line = element('div', 'dec-line');
       line.append(element('time', '', clock(event.slot ?? event.time)));
@@ -274,7 +333,14 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     }
   }
 
-  let rowsWaiting = false;
+  // Many arrive at once: draw them together.
+  let waiting = false;
+  function later(): void {
+    if (waiting) return;
+    waiting = true;
+    window.setTimeout(() => { waiting = false; showRows(); showMap(); }, 250);
+  }
+
   function onEvent(event: any): void {
     switch (event.type) {
       case 'status':
@@ -294,10 +360,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
         break;
       case 'row':
         rows.set(String(event.row.id), event.row);
-        if (!rowsWaiting) {
-          rowsWaiting = true;
-          window.setTimeout(() => { rowsWaiting = false; showRows(); }, 250);
-        }
+        later();
         break;
     }
   }
@@ -337,6 +400,7 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
     if (window.matchMedia('(max-width: 700px)').matches && controls.getAttribute('aria-expanded') === 'true') controls.click();
     clear();
     showState('Starting');
+    void chooseView();
     connect();
     showChoice();
   }
@@ -362,7 +426,8 @@ export function setUpDecoders(tuneTo: (hz: number, mode: string) => void): { ref
   output.addEventListener('touchmove', () => { following = false; }, { passive: true });
   byId('decoderClose').addEventListener('click', () => stop());
   byId('decoderClear').addEventListener('click', () => clear());
-  window.setInterval(showRows, 5_000);
+  viewButton.addEventListener('click', () => { mapWanted = !mapWanted; void chooseView(); });
+  window.setInterval(() => { showRows(); showMap(); }, 5_000);
   void refresh();
   return { refresh: () => void refresh() };
 }

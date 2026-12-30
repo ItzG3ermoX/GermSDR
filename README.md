@@ -157,6 +157,12 @@ decoder, press one of its usual frequencies or tune yourself, and press
 | Sensors 433 / 868 | weather sensors, remotes, meters | `rtl_433` |
 | POCSAG, FLEX | pagers, admin only | `multimon-ng` |
 
+FT8, FT4, APRS, ADS-B, AIS and HFDL have a **Map** button: it shows who said
+where they are. An FT8 place is the middle of a locator square, so up to about
+100 km off. Map pictures come straight from openstreetmap.org to the visitor's
+browser, only once the map is opened. No key is needed, but keep the credit on
+the map visible.
+
 - The Docker image builds the programs itself. On other Linux systems run
   `sudo tools/build-decoders.sh /opt/decoders` (the packages it needs are listed
   in the file). On Windows only the built-in ones work.

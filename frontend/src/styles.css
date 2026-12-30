@@ -1037,6 +1037,75 @@ input[type="checkbox"] {
   user-select: text;
   -webkit-user-select: text;
 }
+.dec-output[hidden],
+.dec-map[hidden] {
+  display: none;
+}
+.dec-view {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid #22394a;
+  border-radius: 7px;
+  background: #122230;
+  color: #cfe0ea;
+  font-size: 0.74rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dec-view[hidden] {
+  display: none;
+}
+.dec-panel.with-map {
+  width: min(860px, calc(100% - 392px));
+  height: 520px;
+}
+.dec-map {
+  flex: 1 1 auto;
+  min-height: 0;
+  border-radius: 0 0 11px 11px;
+  background: #0b151d;
+  isolation: isolate; /* the map's own layers stay below the page's */
+}
+.dec-panel .dec-map .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.88);
+}
+.dec-panel .dec-map .leaflet-control-attribution,
+.dec-panel .dec-map .leaflet-bar a {
+  background: rgba(10, 20, 29, 0.88);
+  color: #cfe0ea;
+}
+.dec-panel .dec-map .leaflet-bar a { border-color: #28404f; }
+.dec-panel .dec-map .leaflet-control-attribution a { color: var(--accent-strong); }
+.map-dot,
+.map-arrow {
+  display: block;
+  width: 16px;
+  height: 16px;
+  background: var(--yellow, #ffd54a);
+}
+.map-dot {
+  clip-path: circle(5px);
+}
+.map-arrow {
+  clip-path: polygon(50% 0, 88% 100%, 50% 76%, 12% 100%);
+}
+.dec-panel .dec-map .map-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: #fff;
+  font: 600 11px/1.2 var(--mono);
+  text-shadow: 0 0 3px #000, 0 0 3px #000, 0 0 2px #000;
+}
+.dec-panel .dec-map .map-name::before { display: none; }
+.dec-panel .dec-map .map-name.covered { visibility: hidden; }
+.dec-panel .dec-map .leaflet-bar a.leaflet-disabled { opacity: 0.55; }
+.dec-panel .dec-map .leaflet-popup-content-wrapper,
+.dec-panel .dec-map .leaflet-popup-tip {
+  background: #10202b;
+  color: #dbe8f0;
+}
 .dec-output.text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1179,6 +1248,11 @@ input[type="checkbox"] {
     bottom: auto;
     width: calc(100% - 16px);
     height: 38%;
+  }
+  .dec-panel.with-map {
+    width: calc(100% - 16px);
+    height: calc(100% - 252px - var(--spectrum-height)); /* above the closed controls */
+    min-height: 200px;
   }
 }
 

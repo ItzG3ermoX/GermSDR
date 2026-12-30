@@ -71,6 +71,7 @@ class Spec:
     span_hz: int = 0  # how much around it is needed
     program: str | None = None
     install: str = ""  # shown when the program is missing
+    has_places: bool = False  # senders tell where they are: offer a map
     # Messages meant for one person: pagers. Not for a public page.
     admin_only: bool = False
 
@@ -206,8 +207,10 @@ class TextLog:
         self._emit = emit
         self._last: deque[dict[str, object]] = deque(maxlen=size)
 
-    def add(self, text: str, **more: object) -> None:
+    def add(self, text: str, place: dict[str, object] | None = None, **more: object) -> None:
         event = {"type": "message", "time": int(time.time()), "text": text[:2_000], **more}
+        if place is not None:
+            event["place"] = place
         self._last.append(event)
         self._emit(event)
 

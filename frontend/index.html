@@ -247,10 +247,12 @@
           <header>
             <h2 id="decoderTitle"></h2>
             <span id="decoderState" class="dec-state" role="status"></span>
+            <button id="decoderView" class="dec-view" type="button" aria-pressed="false" hidden>Map</button>
             <button id="decoderClear" class="icon-btn" type="button" title="Clear" aria-label="Clear"><i data-lucide="eraser"></i></button>
             <button id="decoderClose" class="icon-btn" type="button" title="Stop and close" aria-label="Stop and close"><i data-lucide="x"></i></button>
           </header>
           <div id="decoderOutput" class="dec-output" tabindex="0"></div>
+          <div id="decoderMap" class="dec-map" hidden></div>
         </section>
 
         <section id="helpPanel" class="help-panel" aria-label="Help" hidden>

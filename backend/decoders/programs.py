@@ -12,6 +12,7 @@ import numpy as np
 
 from .adsb import AircraftTable
 from .base import Decoder, Emit, ProgramDecoder, TextLog, find_program, load_json, program_environment
+from . import places
 from .channel import FmDemodulator, RealResampler, to_int16
 
 
@@ -50,7 +51,9 @@ class Packet(Multimon):
         super().__init__(emit, (), ("-A",))
 
     def line(self, text: str) -> None:
-        super().line(text.removeprefix("APRS: "))
+        text = text.strip().removeprefix("APRS: ")
+        if text:
+            self._log.add(text, places.from_aprs(text))
 
 
 class Ism(ProgramDecoder):
@@ -210,9 +213,10 @@ class AircraftData(ProgramDecoder):
         data = load_json(text)
         message = data.get("vdl2") or data.get("hfdl") or data
         mhz = message.get("freq", 0) / 1e6
+        where = places.from_hfdl(message)
         acars = find_acars(message)
         if acars is not None:
-            self._log.add(acars_text(acars), mhz=mhz)
+            self._log.add(acars_text(acars), where, mhz=mhz)
             return
         frame = message.get("avlc") or message.get("lpdu") or message.get("spdu") or {}
         source = frame.get("src") or {}
@@ -220,7 +224,9 @@ class AircraftData(ProgramDecoder):
         kind = frame.get("type")
         kind = kind.get("name", "") if isinstance(kind, dict) else frame.get("cmd") or "ground station"
         ends = [str(end.get("addr") or end.get("name") or end.get("id") or "") for end in (source, target)]
-        self._log.add(f"{' to '.join(end for end in ends if end)} {kind}".strip(), mhz=mhz)
+        if where is not None:
+            kind = f"{where['id']} at {where['lat']:.2f}, {where['lon']:.2f}"
+        self._log.add(f"{' to '.join(end for end in ends if end)} {kind}".strip(), where, mhz=mhz)
 
     def snapshot(self) -> list[dict[str, object]]:
         return self._log.events()
@@ -313,7 +319,8 @@ class Ft8(Decoder):
         for text in output.decode("utf-8", errors="replace").splitlines():
             match = re.match(r"\d{6} +([+-][\d.]+) +([+-][\d.]+) +(\d+) ~ +(.+)", text)
             if match and "Error [" not in text:
-                self._log.add(match[4].strip(), audio_hz=int(match[3]), slot=int(slot * self._slot))
+                words = match[4].strip()
+                self._log.add(words, places.from_ft8(words), audio_hz=int(match[3]), slot=int(slot * self._slot))
 
     def snapshot(self) -> list[dict[str, object]]:
         return self._log.events()

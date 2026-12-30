@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend import decoders
 from backend.config import Settings
-from backend.decoders import SPECS, adsb, rds
+from backend.decoders import SPECS, adsb, places, rds
 from backend.decoders.channel import Channelizer
 from backend.decoders.pictures import SSTV_MODES
 from backend.decoders.programs import AircraftData, Ft8
@@ -219,6 +219,7 @@ def test_ft8_waits_for_the_time_slot(tmp_path):
         decoder.process(signal[i : i + 1_200])
         now[0] += 0.1
     assert [(e["text"], e["audio_hz"], e["slot"]) for e in events] == [("CQ OK1ABC JO70", 1_200, 0)]
+    assert events[0]["place"] == {"id": "OK1ABC", "lat": 50.5, "lon": 15.0, "detail": "JO70"}
 
 
 def dmr_call(seconds, rate=48_000):
@@ -258,6 +259,48 @@ def test_dmr_log_and_slots():
     one, two, quiet = (np.tile(np.array(pair, dtype=np.int16), (4_000, 1)) for pair in ((5, 0), (7, 9), (0, 9)))
     heard = [int(chooser.choose(part)[0]) for part in (one, two, quiet, quiet, quiet, two)]
     assert heard == [5, 7, 0, 0, 9, 9]
+
+
+# --- places for the map ------------------------------------------------------
+
+
+@pytest.mark.parametrize("text, found", [
+    ("CQ OK1ABC JO70", ("OK1ABC", 50.5, 15.0)),
+    ("CQ DX PY2XYZ GG66", ("PY2XYZ", -23.5, -47.0)),
+    ("DL1XYZ <OK1ABC/P> FN42", ("OK1ABC/P", 42.5, -71.0)),
+    ("DL1XYZ OK1ABC RR73", None), ("DL1XYZ OK1ABC R-12", None), ("CQ OK1ABC", None), ("HELLO WORLD JO70", None), ("", None),
+])
+def test_place_in_ft8(text, found):
+    place = places.from_ft8(text)
+    assert (place and (place["id"], place["lat"], place["lon"])) == found
+
+
+@pytest.mark.parametrize("text, found", [
+    ("OK1ABC>APRS:!5004.52N/01426.27E-Test", ("OK1ABC", 50.07533, 14.43783, "Test")),
+    ("PY2XYZ-9>APRS,WIDE1-1:@092345z2330.00S/04637.50W>", ("PY2XYZ-9", -23.5, -46.625, None)),
+    ("N0CALL>APRS:=/5L!!<*e7>7P[note", ("N0CALL", 49.5, -72.75, "note")),
+    ("OK0ABC>APRS:;OK0DEF   *111111z5004.52N/01426.27ErRepeater", ("OK0DEF", 50.07533, 14.43783, "Repeater")),
+    ("OK1ABC>APRS:)Shop!5004.52N/01426.27E-", ("Shop", 50.07533, 14.43783, None)),
+    ("OK1ABC>APRS:!0000.00N/00000.00E-", None), ("OK1ABC>APRS:!9904.52N/01426.27E-", None),
+    ("OK1ABC>APRS:>status 5004.52N", None), ("OK1ABC>APRS::DL1XYZ   :hello", None), ("nothing", None), ("A>B:", None),
+])
+def test_place_in_aprs(text, found):
+    place = places.from_aprs(text)
+    if found is None:
+        assert place is None
+        return
+    assert (place["id"], place.get("detail")) == (found[0], found[3])
+    assert (place["lat"], place["lon"]) == pytest.approx(found[1:3], abs=0.001)
+
+
+def test_place_in_hfdl():
+    lines = []
+    reader = AircraftData(lines.append)
+    reader.line('{"hfdl":{"freq":8942000,"lpdu":{"src":{"id":7},"dst":{"id":1},"hfnpdu":{"flight_id":"OK0123",'
+                '"pos":{"lat":51.25,"lon":-20.5}}}}}')
+    reader.line('{"hfdl":{"freq":8942000,"lpdu":{"src":{"id":7},"hfnpdu":{"flight_id":"OK0123","pos":{"lat":180.0,"lon":180.0}}}}}')
+    assert lines[0]["text"] == "7 to 1 OK0123 at 51.25, -20.50" and lines[0]["place"]["id"] == "OK0123"
+    assert "place" not in lines[1]
 
 
 # --- the server -------------------------------------------------------------
