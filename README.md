@@ -175,6 +175,9 @@ per minute and two hours at most. The name holds the start time (UTC), frequency
 and mode. It is made in the visitor's browser and never stored on the server. The
 volume slider does not change it, retuning and squelch do.
 
+Press **S** to copy the waterfall, without the controls over it, to the clipboard
+as a picture. Where the browser does not allow that, it is downloaded.
+
 ## Decoders
 
 The **Decode** tab reads digital signals out of the received band. Pick a

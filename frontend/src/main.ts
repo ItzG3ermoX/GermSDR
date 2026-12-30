@@ -220,13 +220,14 @@ let tunesInFlight = 0;
 
 // Errors get their own box: the source label is rewritten by every status poll.
 let noticeTimer: number | undefined;
-function showNotice(message: string): void {
+function showNotice(message: string, good = false): void {
   ui.notice.textContent = message;
+  ui.notice.classList.toggle('good', good);
   ui.notice.hidden = false;
   window.clearTimeout(noticeTimer);
   noticeTimer = window.setTimeout(() => {
     ui.notice.hidden = true;
-  }, 8000);
+  }, good ? 2500 : 8000);
 }
 
 // FastAPI sends {"detail": "text"} or {"detail": [{"loc": [...], "msg": "text"}]}.
@@ -1696,6 +1697,31 @@ async function startAudio(): Promise<void> {
 // --------------------------------------------------------------------------
 // Keyboard shortcuts
 // --------------------------------------------------------------------------
+async function copyWaterfall(): Promise<void> {
+  const picture = renderer?.snapshot();
+  if (!picture) {
+    showNotice('There is no waterfall yet');
+    return;
+  }
+  try {
+    // The promise goes in as it is: Safari allows no waiting before write().
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': picture })]);
+    showNotice('Waterfall copied, paste it anywhere', true);
+  } catch {
+    // No https, an old browser, or not allowed: a file is better than nothing.
+    try {
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await picture);
+      link.download = `germsdr_${new Date().toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '-')}_UTC.png`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+      showNotice('This browser does not allow copying, so the picture was downloaded', true);
+    } catch {
+      showNotice('The picture could not be made');
+    }
+  }
+}
+
 window.addEventListener('keydown', (event) => {
   // Leave browser shortcuts (Ctrl +) and focused controls alone: arrows belong
   // to a focused slider or list, Space to a focused checkbox or button.
@@ -1709,6 +1735,11 @@ window.addEventListener('keydown', (event) => {
       // Space: toggle audio
       event.preventDefault();
       ui.audioButton.click();
+      break;
+    case 's':
+    case 'S':
+      event.preventDefault();
+      if (!event.repeat) void copyWaterfall();
       break;
     case '+':
     case '=':

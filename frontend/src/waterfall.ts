@@ -129,6 +129,7 @@ export class WaterfallRenderer {
   private quadBuffer!: WebGLBuffer;
   private rowBuffer: Uint8Array;
   private writeRow = 0;
+  private shown?: [number, number, number, number]; // what draw() was last given
   private readonly listeners = new AbortController();
   private readonly sourceWidth: number;
   private readonly textureWidth: number;
@@ -266,6 +267,7 @@ export class WaterfallRenderer {
 
   /** Show `rate` Hz around `center`. */
   draw(dbMin: number, dbMax: number, center: number, rate: number): void {
+    this.shown = [dbMin, dbMax, center, rate];
     const gl = this.gl;
     this.resize();
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
@@ -295,10 +297,29 @@ export class WaterfallRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_width'), gl.drawingBufferWidth);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_height'), gl.drawingBufferHeight);
-    const rowPx = Math.max(1, Math.round((window.devicePixelRatio || 1) / 1.5));
+    const rowPx = this.rowPixels();
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_rowPx'), rowPx);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_rows'), rows);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private rowPixels(): number {
+    return Math.max(1, Math.round((window.devicePixelRatio || 1) / 1.5));
+  }
+
+  /** The picture as it is now, without the part that is still empty. */
+  snapshot(): Promise<Blob> | undefined {
+    if (!this.shown || !this.writeRow) return undefined;
+    // The browser clears a WebGL picture once it was shown: draw it again and
+    // copy it at once.
+    this.draw(...this.shown);
+    const copy = document.createElement('canvas');
+    copy.width = this.canvas.width;
+    copy.height = Math.min(this.canvas.height, Math.min(this.writeRow, this.height) * this.rowPixels());
+    copy.getContext('2d')!.drawImage(this.canvas, 0, 0);
+    return new Promise((resolve, reject) => {
+      copy.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('no picture'))), 'image/png');
+    });
   }
 
   setColorMap(name: ColorMapName): void {
